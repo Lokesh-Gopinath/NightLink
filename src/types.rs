@@ -11,6 +11,10 @@ use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::group::Group;
+use crate::theme::Theme;
+use crate::transfer::{ActiveTransfer, PendingFileOffer, TransferId};
+
 /// The prompt text most recently drawn by the shell. Background printers use
 /// it to redraw a fresh prompt after emitting async output, so the user never
 /// has to press Enter just to get the input line back.
@@ -19,9 +23,6 @@ pub static LAST_PROMPT: std::sync::Mutex<String> = std::sync::Mutex::new(String:
 pub type NLID = String;
 pub type Error = anyhow::Error;
 
-use crate::group::Group;
-use crate::theme::Theme;
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     pub nl_id: NLID,
@@ -29,6 +30,8 @@ pub struct Config {
     pub private_key_encrypted: Vec<u8>,
     pub public_key: Vec<u8>,
     pub tor_address: Option<String>,
+    /// Optional override for the download directory (None = standard Downloads folder).
+    pub download_dir: Option<PathBuf>,
     pub contacts: HashMap<NLID, Contact>,
     /// Group chats: group ID -> group definition.
     #[serde(default)]
@@ -123,6 +126,10 @@ pub struct AppState {
     pub active: ActiveContext,
     pub pending_connections: Vec<PendingConnection>, // Pending connection requests
     pub is_tor_ready: bool,
+    /// Active file transfers, keyed by transfer ID.
+    pub active_transfers: HashMap<TransferId, ActiveTransfer>,
+    /// A pending file offer waiting for the user to accept or reject.
+    pub pending_file_offer: Option<PendingFileOffer>,
 }
 
 impl AppState {
@@ -132,6 +139,8 @@ impl AppState {
             active: ActiveContext::None,
             pending_connections: Vec::new(),
             is_tor_ready: false,
+            active_transfers: HashMap::new(),
+            pending_file_offer: None,
         }
     }
 }

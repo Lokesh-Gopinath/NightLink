@@ -1,6 +1,6 @@
 [package]
 name = "nite"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Tor-only P2P encrypted chat"
 license = "GPL-3.0"
@@ -8,12 +8,9 @@ license = "GPL-3.0"
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
 tokio = { version = "1.32", features = ["full"] }
-tokio-util = "0.7"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-owo-colors = "3.5"
-socks = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.7"
 directories = "5.0"
@@ -26,6 +23,8 @@ sha2 = "0.10"
 hex = "0.4"
 argon2 = { version = "0.5", features = ["std"] }
 rpassword = "7.5"
+uuid = { version = "1.17", features = ["v4"] }
+dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.48", features = [
@@ -37,7 +36,6 @@ windows-sys = { version = "0.48", features = [
 
 [dev-dependencies]
 tempfile = "3.8"
-assert_cmd = "2.0"
 
 [build-dependencies]
 winres = "0.1"

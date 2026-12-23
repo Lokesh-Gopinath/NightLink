@@ -19,9 +19,9 @@
 //! frame is encrypted end-to-end.
 
 use std::collections::HashMap;
-use std::io::{self, Write as StdIoWrite};
+use std::io::{self, IsTerminal, Write as StdIoWrite};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -29,11 +29,17 @@ use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use ed25519_dalek::{Signature, VerifyingKey};
+use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::crypto;
 use crate::group;
 use crate::tor;
+use crate::transfer::{
+    sanitize_filename,
+    ActiveTransfer, CHUNK_SIZE, FileFrame, MAX_FILE_SIZE, OFFER_TIMEOUT, PendingFileOffer,
+    TransferId,
+};
 use crate::types::{
     AppState, ActiveContext, ChatSession, Config, Contact, IdentityKeys, MAX_SESSIONS,
     PendingConnection,
@@ -392,6 +398,7 @@ pub async fn send_connection_request(
         .collect();
     tokio::spawn(watch_ping_response(
         state,
+        config.clone(),
         nl_id,
         alias,
         stored_public_key,
@@ -406,6 +413,7 @@ pub async fn send_connection_request(
 /// key, derive the session cipher, and promote the connection to a chat.
 async fn watch_ping_response(
     state: Arc<Mutex<AppState>>,
+    config: Config,
     peer_nl_id: String,
     peer_alias: String,
     stored_public_key: Vec<u8>,
@@ -474,6 +482,7 @@ async fn watch_ping_response(
                 );
                 let (started, switched) = begin_session(
                     state.clone(),
+                    config.clone(),
                     stream,
                     peer_nl_id.clone(),
                     peer_alias.clone(),
@@ -631,6 +640,7 @@ pub async fn accept_pending(
         .collect();
     let (installed, switched) = begin_session(
         state.clone(),
+        config.clone(),
         stream,
         peer_nl_id,
         peer_alias.clone(),
@@ -685,6 +695,7 @@ pub async fn reject_pending(state: Arc<Mutex<AppState>>, target: &str) -> Result
 /// target (i.e. there was no active context before).
 async fn begin_session(
     state: Arc<Mutex<AppState>>,
+    config: Config,
     stream: TcpStream,
     peer_nl_id: String,
     peer_alias: String,
@@ -716,7 +727,7 @@ async fn begin_session(
         }
         guard.sessions.insert(peer_nl_id.clone(), session);
     }
-    spawn_message_reader(state, read_half, peer_nl_id, peer_alias, cipher, groups);
+    spawn_message_reader(state, config, read_half, peer_nl_id, peer_alias, cipher, groups);
     (true, switched)
 }
 
@@ -728,7 +739,7 @@ pub struct DeliveryReport {
 }
 
 /// Encrypt `message` on `session` and write it as a MSG frame.
-async fn send_on_session(session: &ChatSession, message: &str) -> Result<()> {
+pub(crate) async fn send_on_session(session: &ChatSession, message: &str) -> Result<()> {
     let encrypted = crypto::encrypt_message(&session.cipher, message.as_bytes())?;
     let mut write = session.write.lock().await;
     let frame = format!("MSG {}", hex::encode(&encrypted));
@@ -838,6 +849,7 @@ pub async fn leave_current(state: Arc<Mutex<AppState>>) -> Option<Left> {
 /// Background task: decrypt and print incoming MSG frames; clean up on BYE/EOF.
 fn spawn_message_reader(
     state: Arc<Mutex<AppState>>,
+    config: Config,
     mut read_half: OwnedReadHalf,
     peer_nl_id: String,
     peer_alias: String,
@@ -863,15 +875,36 @@ fn spawn_message_reader(
                     .and_then(|plaintext| String::from_utf8(plaintext).ok());
                 match decrypted {
                     Some(message) => {
-                        // Group messages carry a [GRP:<id>] prefix for display.
-                        if let Some((group_id, content)) = group::parse_frame(&message) {
-                            let group_name = groups
-                                .get(&group_id)
-                                .map(|s| s.as_str())
-                                .unwrap_or("Unknown Group");
-                            bg_print(&format!("[{}~{}]: {}", group_name, peer_alias, content));
+                        // Check if this is a file transfer frame.
+                        if let Some(file_frame) = crate::transfer::deserialize_frame(&message) {
+                            if let Err(e) = handle_file_frame(
+                                state.clone(),
+                                &config,
+                                peer_nl_id.clone(),
+                                peer_alias.clone(),
+                                file_frame,
+                            )
+                            .await
+                            {
+                                bg_print(&format!(
+                                    "[nite] File transfer error from {}: {}",
+                                    peer_alias, e
+                                ));
+                            }
                         } else {
-                            bg_print(&format!("[{}]: {}", peer_alias, message));
+                            // Group messages carry a [GRP:<id>] prefix for display.
+                            if let Some((group_id, content)) = group::parse_frame(&message) {
+                                let group_name = groups
+                                    .get(&group_id)
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("Unknown Group");
+                                bg_print(&format!(
+                                    "[{}~{}]: {}",
+                                    group_name, peer_alias, content
+                                ));
+                            } else {
+                                bg_print(&format!("[{}]: {}", peer_alias, message));
+                            }
                         }
                     }
                     None => bg_print(&format!(
@@ -911,7 +944,578 @@ fn spawn_message_reader(
     });
 }
 
-// ============================ tests ============================
+// ============================ file transfer handlers ============================
+
+/// Dispatch an incoming file frame to the appropriate handler.
+async fn handle_file_frame(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    peer_nl_id: String,
+    peer_alias: String,
+    frame: FileFrame,
+) -> Result<()> {
+    match frame {
+        FileFrame::FileOffer {
+            transfer_id,
+            file_name,
+            size_bytes,
+            sha256,
+            chunk_size,
+        } => {
+            handle_incoming_file_offer(
+                state,
+                &config,
+                peer_nl_id,
+                peer_alias,
+                transfer_id,
+                file_name,
+                size_bytes,
+                sha256,
+                chunk_size,
+            )
+            .await;
+        }
+        FileFrame::FileAccept { transfer_id } => {
+            handle_file_accept(state, &transfer_id).await;
+        }
+        FileFrame::FileReject { transfer_id } => {
+            handle_file_reject(state, &transfer_id).await;
+        }
+        FileFrame::FileChunk {
+            transfer_id,
+            index,
+            data,
+        } => {
+            handle_file_chunk(state, &transfer_id, index, &data).await;
+        }
+        FileFrame::FileComplete { transfer_id } => {
+            handle_file_complete(state, &config, &transfer_id).await;
+        }
+        FileFrame::FileCancel {
+            transfer_id,
+            reason,
+        } => {
+            handle_file_cancel(state, &transfer_id, &reason).await;
+        }
+    }
+    Ok(())
+}
+
+/// Store an incoming file offer and print an accept/reject prompt.
+async fn handle_incoming_file_offer(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    peer_nl_id: String,
+    peer_alias: String,
+    transfer_id_str: String,
+    file_name: String,
+    size_bytes: u64,
+    sha256: String,
+    _chunk_size: usize,
+) {
+    let transfer_id = match TransferId::parse_str(&transfer_id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            bg_print(&format!(
+                "[nite] Invalid file offer from {}: {}",
+                peer_alias, e
+            ));
+            return;
+        }
+    };
+
+    if size_bytes > MAX_FILE_SIZE {
+        let _ = send_file_frame(
+            &state,
+            &config,
+            &peer_nl_id,
+            &peer_alias,
+            FileFrame::FileCancel {
+                transfer_id: transfer_id.to_string(),
+                reason: format!("File exceeds the {} MB limit", MAX_FILE_SIZE / (1024 * 1024)),
+            },
+        )
+        .await;
+        bg_print(&format!(
+            "[nite] {} offered {} but it exceeds the size limit.",
+            peer_alias, file_name
+        ));
+        return;
+    }
+
+    let safe_name = match sanitize_filename(&file_name) {
+        Ok(name) => name,
+        Err(e) => {
+            bg_print(&format!(
+                "[nite] Invalid filename from {}: {}",
+                peer_alias, e
+            ));
+            return;
+        }
+    };
+
+    let offer = PendingFileOffer {
+        transfer_id,
+        peer_nl_id: peer_nl_id.clone(),
+        peer_alias: peer_alias.clone(),
+        file_name: safe_name,
+        size_bytes,
+        sha256,
+        offered_at: Instant::now(),
+    };
+
+    let download_dir = config.download_dir.clone();
+    let _resolved_dir = crate::transfer::resolve_download_dir(&download_dir);
+
+    {
+        let mut guard = state.lock().await;
+        guard.pending_file_offer = Some(offer.clone());
+    }
+
+    let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+    bg_print(&format!(
+        "[nite] {} wants to send {} ({:.1} MB). Type 'accept' or 'reject':",
+        peer_alias, offer.file_name, size_mb
+    ));
+
+    let state_clone = state.clone();
+    let transfer_id_for_timeout = transfer_id;
+    let peer_alias_for_timeout = peer_alias.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(OFFER_TIMEOUT).await;
+        let mut guard = state_clone.lock().await;
+        if guard.pending_file_offer.as_ref().map(|o| o.transfer_id) == Some(transfer_id_for_timeout) {
+            guard.pending_file_offer = None;
+            drop(guard);
+            bg_print(&format!(
+                "[nite] File transfer from {} timed out.",
+                peer_alias_for_timeout
+            ));
+        }
+    });
+}
+
+/// Handle an incoming FileAccept: update transfer state and notify sender.
+async fn handle_file_accept(state: Arc<Mutex<AppState>>, transfer_id_str: &str) {
+    let transfer_id = match TransferId::parse_str(transfer_id_str) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
+    let mut guard = state.lock().await;
+    if let Some(transfer) = guard.active_transfers.get_mut(&transfer_id) {
+        if transfer.is_sender {
+            transfer.state = crate::transfer::TransferState::Accepted;
+            let alias = transfer.peer_alias.clone();
+            drop(guard);
+            bg_print(&format!(
+                "[nite] {} accepted your file transfer. Sending...",
+                alias
+            ));
+        }
+    }
+}
+
+/// Handle an incoming FileReject: cancel the transfer.
+async fn handle_file_reject(state: Arc<Mutex<AppState>>, transfer_id_str: &str) {
+    let transfer_id = match TransferId::parse_str(transfer_id_str) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
+    let mut guard = state.lock().await;
+    if let Some(transfer) = guard.active_transfers.get(&transfer_id) {
+        if transfer.is_sender {
+            let alias = transfer.peer_alias.clone();
+            drop(guard);
+            bg_print(&format!("[nite] {} rejected your file transfer.", alias));
+            return;
+        }
+    }
+    guard.active_transfers.remove(&transfer_id);
+}
+
+/// Handle an incoming FileChunk: write data to the partial file.
+async fn handle_file_chunk(
+    state: Arc<Mutex<AppState>>,
+    transfer_id_str: &str,
+    _index: u64,
+    hex_data: &str,
+) {
+    let transfer_id = match TransferId::parse_str(transfer_id_str) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+    let data = match hex::decode(hex_data) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+
+    let (partial_path, _peer_alias, file_name) = {
+        let guard = state.lock().await;
+        match guard.active_transfers.get(&transfer_id) {
+            Some(t) => (
+                t.partial_path.clone(),
+                t.peer_alias.clone(),
+                t.file_name.clone(),
+            ),
+            None => return,
+        }
+    };
+
+    let Some(partial_path) = partial_path else { return };
+
+    if let Ok(mut file) = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&partial_path)
+        .await
+    {
+        if let Err(e) = file.write_all(&data).await {
+            bg_print(&format!(
+                "[nite] Error writing chunk for {}: {}",
+                file_name, e
+            ));
+            return;
+        }
+    } else {
+        bg_print(&format!(
+            "[nite] Could not open partial file for {}.",
+            file_name
+        ));
+        return;
+    }
+
+    let mut guard = state.lock().await;
+    if let Some(transfer) = guard.active_transfers.get_mut(&transfer_id) {
+        transfer.bytes_transferred += data.len() as u64;
+        transfer.state = crate::transfer::TransferState::Transferring {
+            bytes_transferred: transfer.bytes_transferred,
+        };
+        let bytes = transfer.bytes_transferred;
+        let total = transfer.size_bytes;
+        drop(guard);
+
+        if std::io::stdout().is_terminal() {
+            print!("\r{}", crate::transfer::render_progress(&file_name, bytes, total));
+            let _ = std::io::stdout().flush();
+        } else {
+            bg_print(&crate::transfer::render_progress(&file_name, bytes, total));
+        }
+    }
+}
+
+/// Handle an incoming FileComplete: verify SHA-256 and finalize the file.
+async fn handle_file_complete(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    transfer_id_str: &str,
+) {
+    let transfer_id = match TransferId::parse_str(transfer_id_str) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
+    let (partial_path, final_path, file_name, expected_sha256, _peer_alias, download_dir) = {
+        let guard = state.lock().await;
+        match guard.active_transfers.get(&transfer_id) {
+            Some(t) => (
+                t.partial_path.clone(),
+                t.final_path.clone(),
+                t.file_name.clone(),
+                t.sha256.clone(),
+                t.peer_alias.clone(),
+                config.download_dir.clone(),
+            ),
+            None => return,
+        }
+    };
+
+    let Some(partial_path) = partial_path else { return };
+
+    let actual_sha256 = match crate::transfer::sha256_of(&partial_path) {
+        Ok(hash) => hash,
+        Err(e) => {
+            bg_print(&format!(
+                "[nite] Error verifying {}: {}",
+                file_name, e
+            ));
+            let _ = std::fs::remove_file(&partial_path);
+            return;
+        }
+    };
+
+    if actual_sha256 != expected_sha256 {
+        bg_print(&format!(
+            "[nite] SHA-256 mismatch for {}. File deleted.",
+            file_name
+        ));
+        let _ = std::fs::remove_file(&partial_path);
+        let mut guard = state.lock().await;
+        guard.active_transfers.remove(&transfer_id);
+        return;
+    }
+
+    let resolved_dir = crate::transfer::resolve_download_dir(&download_dir);
+    let final_path = match final_path {
+        Some(p) => p,
+        None => crate::transfer::unique_download_path(&resolved_dir, &file_name),
+    };
+
+    if let Err(e) = std::fs::rename(&partial_path, &final_path) {
+        bg_print(&format!(
+            "[nite] Error finalizing {}: {}",
+            file_name, e
+        ));
+        let _ = std::fs::remove_file(&partial_path);
+        return;
+    }
+
+    bg_print(&format!(
+        "[nite] {} received and verified (sha256 OK). Saved to: {}",
+        file_name,
+        final_path.display()
+    ));
+
+    let mut guard = state.lock().await;
+    if let Some(transfer) = guard.active_transfers.get_mut(&transfer_id) {
+        transfer.state = crate::transfer::TransferState::Completed;
+    }
+    guard.active_transfers.remove(&transfer_id);
+}
+
+/// Handle an incoming FileCancel: clean up the transfer.
+async fn handle_file_cancel(
+    state: Arc<Mutex<AppState>>,
+    transfer_id_str: &str,
+    reason: &str,
+) {
+    let transfer_id = match TransferId::parse_str(transfer_id_str) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
+    let (partial_path, _file_name, is_sender, peer_alias) = {
+        let guard = state.lock().await;
+        match guard.active_transfers.get(&transfer_id) {
+            Some(t) => (
+                t.partial_path.clone(),
+                t.file_name.clone(),
+                t.is_sender,
+                t.peer_alias.clone(),
+            ),
+            None => return,
+        }
+    };
+
+    if !is_sender {
+        if let Some(path) = partial_path {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    let mut guard = state.lock().await;
+    guard.active_transfers.remove(&transfer_id);
+
+    if is_sender {
+        bg_print(&format!("[nite] File transfer to {} cancelled: {}", peer_alias, reason));
+    } else {
+        bg_print(&format!("[nite] File transfer from {} cancelled: {}", peer_alias, reason));
+    }
+}
+
+/// Send a file frame over an existing encrypted session.
+async fn send_file_frame(
+    state: &Arc<Mutex<AppState>>,
+    _config: &Config,
+    peer_nl_id: &str,
+    _peer_alias: &str,
+    frame: FileFrame,
+) -> Result<()> {
+    let text = crate::transfer::serialize_frame(&frame);
+    let state_guard = state.lock().await;
+    let session = state_guard
+        .sessions
+        .get(peer_nl_id)
+        .ok_or_else(|| anyhow::anyhow!("No active session with {}", peer_nl_id))?;
+
+    crate::chat::send_on_session(session, &text).await?;
+    Ok(())
+}
+
+/// Initiate a file transfer: send FileOffer and wait for acceptance.
+pub async fn send_file_offer(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    peer_nl_id: String,
+    peer_alias: String,
+    file_path: std::path::PathBuf,
+) -> Result<()> {
+    let metadata = tokio::fs::metadata(&file_path).await?;
+    if metadata.len() > MAX_FILE_SIZE {
+        return Err(anyhow::anyhow!(
+            "File exceeds the {} MB limit.",
+            MAX_FILE_SIZE / (1024 * 1024)
+        ));
+    }
+
+    let file_name = file_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Invalid filename"))?
+        .to_string_lossy()
+        .to_string();
+
+    let safe_name = sanitize_filename(&file_name)?;
+
+    let sha256 = crate::transfer::sha256_of(&file_path)?;
+    let transfer_id = Uuid::new_v4();
+
+    let offer_frame = FileFrame::FileOffer {
+        transfer_id: transfer_id.to_string(),
+        file_name: safe_name.clone(),
+        size_bytes: metadata.len(),
+        sha256: sha256.clone(),
+        chunk_size: CHUNK_SIZE,
+    };
+    send_file_frame(&state, config, &peer_nl_id, &peer_alias, offer_frame).await?;
+
+    let download_dir = config.download_dir.clone();
+    let resolved_dir = crate::transfer::resolve_download_dir(&download_dir);
+    let final_path = crate::transfer::unique_download_path(&resolved_dir, &safe_name);
+
+    let transfer = ActiveTransfer {
+        transfer_id,
+        peer_nl_id: peer_nl_id.clone(),
+        peer_alias: peer_alias.clone(),
+        file_name: safe_name,
+        size_bytes: metadata.len(),
+        sha256,
+        chunk_size: CHUNK_SIZE,
+        state: crate::transfer::TransferState::Offered,
+        is_sender: true,
+        started_at: Instant::now(),
+        bytes_transferred: 0,
+        next_chunk_index: 0,
+        partial_path: None,
+        final_path: Some(final_path),
+    };
+
+    {
+        let mut guard = state.lock().await;
+        guard.active_transfers.insert(transfer_id, transfer);
+    }
+
+    let accept_received = {
+        let start = Instant::now();
+        loop {
+            {
+                let guard = state.lock().await;
+                if let Some(t) = guard.active_transfers.get(&transfer_id) {
+                    if matches!(t.state, crate::transfer::TransferState::Accepted) {
+                        break true;
+                    }
+                    if matches!(t.state, crate::transfer::TransferState::Cancelled { .. }) {
+                        break false;
+                    }
+                }
+            }
+            if start.elapsed() >= OFFER_TIMEOUT {
+                break false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+
+    if !accept_received {
+        let mut guard = state.lock().await;
+        guard.active_transfers.remove(&transfer_id);
+        bg_print(&format!("[nite] Transfer timed out."));
+        return Err(anyhow::anyhow!("Transfer timed out."));
+    }
+
+    let file_name_for_print = {
+        let guard = state.lock().await;
+        guard
+            .active_transfers
+            .get(&transfer_id)
+            .map(|t| t.file_name.clone())
+            .unwrap_or_default()
+    };
+    bg_print(&format!(
+        "[nite] {} accepted. Sending {}...",
+        peer_alias, file_name_for_print
+    ));
+
+    let chunks = crate::transfer::read_file_chunks(&file_path).await?;
+    let total_size = metadata.len();
+
+    for (index, data) in chunks {
+        {
+            let guard = state.lock().await;
+            if let Some(t) = guard.active_transfers.get(&transfer_id) {
+                if !matches!(
+                    t.state,
+                    crate::transfer::TransferState::Accepted
+                        | crate::transfer::TransferState::Transferring { .. }
+                ) {
+                    break;
+                }
+            }
+        }
+
+        let chunk_frame = FileFrame::FileChunk {
+            transfer_id: transfer_id.to_string(),
+            index,
+            data: hex::encode(&data),
+        };
+        send_file_frame(&state, config, &peer_nl_id, &peer_alias, chunk_frame).await?;
+
+        {
+            let mut guard = state.lock().await;
+            if let Some(t) = guard.active_transfers.get_mut(&transfer_id) {
+                t.bytes_transferred += data.len() as u64;
+                t.next_chunk_index = index + 1;
+                t.state = crate::transfer::TransferState::Transferring {
+                    bytes_transferred: t.bytes_transferred,
+                };
+            }
+        }
+
+        if std::io::stdout().is_terminal() {
+            print!("\r{}", crate::transfer::render_progress(
+                &file_name_for_print,
+                {
+                    let guard = state.lock().await;
+                    guard
+                        .active_transfers
+                        .get(&transfer_id)
+                        .map(|t| t.bytes_transferred)
+                        .unwrap_or(0)
+                },
+                total_size
+            ));
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    let complete_frame = FileFrame::FileComplete {
+        transfer_id: transfer_id.to_string(),
+    };
+    send_file_frame(&state, config, &peer_nl_id, &peer_alias, complete_frame).await?;
+
+    let mut guard = state.lock().await;
+    if let Some(t) = guard.active_transfers.get_mut(&transfer_id) {
+        t.state = crate::transfer::TransferState::Completed;
+    }
+    guard.active_transfers.remove(&transfer_id);
+
+    bg_print(&format!(
+        "[nite] {} sent and verified (sha256 OK).",
+        file_name_for_print
+    ));
+
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

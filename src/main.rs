@@ -12,7 +12,11 @@ mod group;
 mod theme;
 mod tor;
 mod chat;
+mod transfer;
 
+use std::path::PathBuf;
+
+use crate::transfer::resolve_download_dir;
 use types::{AppState, Contact};
 
 /// Clear terminal
@@ -182,6 +186,8 @@ enum Commands {
         name: String,
     },
     Theme { name: String },
+    /// Show the resolved download directory and file count
+    Downloads,
     Help,
     Exit,
 }
@@ -547,6 +553,123 @@ async fn start_shell(
                     );
                 }
                 None => println!("[nite] You are not in a chat or group."),
+            }
+            continue;
+        }
+
+        // Handle pending file offer accept/reject (a/r aliases) when in a chat.
+        if now_in_special {
+            let lower = input.to_lowercase();
+            if lower == "accept" || lower == "a" || lower == "reject" || lower == "r" {
+                if let Some(offer) = {
+                    let guard = state.lock().await;
+                    guard.pending_file_offer.clone()
+                } {
+                    let is_accept = lower == "accept" || lower == "a";
+                    let frame = if is_accept {
+                        crate::transfer::FileFrame::FileAccept {
+                            transfer_id: offer.transfer_id.to_string(),
+                        }
+                    } else {
+                        crate::transfer::FileFrame::FileReject {
+                            transfer_id: offer.transfer_id.to_string(),
+                        }
+                    };
+                    let text = crate::transfer::serialize_frame(&frame);
+                    {
+                        let state_guard = state.lock().await;
+                        if let Some(session) = state_guard.sessions.get(&offer.peer_nl_id) {
+                            let _ = chat::send_on_session(session, &text).await;
+                        }
+                    }
+                    let mut guard = state.lock().await;
+                    guard.pending_file_offer = None;
+                    if is_accept {
+                        // Register as receiver transfer.
+                        let download_dir = config.download_dir.clone();
+                        let resolved_dir =
+                            crate::transfer::resolve_download_dir(&download_dir);
+                        let final_path =
+                            crate::transfer::unique_download_path(
+                                &resolved_dir,
+                                &offer.file_name,
+                            );
+                        let transfer = crate::transfer::ActiveTransfer {
+                            transfer_id: offer.transfer_id,
+                            peer_nl_id: offer.peer_nl_id.clone(),
+                            peer_alias: offer.peer_alias.clone(),
+                            file_name: offer.file_name.clone(),
+                            size_bytes: offer.size_bytes,
+                            sha256: offer.sha256.clone(),
+                            chunk_size: crate::transfer::CHUNK_SIZE,
+                            state: crate::transfer::TransferState::Accepted,
+                            is_sender: false,
+                            started_at: std::time::Instant::now(),
+                            bytes_transferred: 0,
+                            next_chunk_index: 0,
+                            partial_path: Some(final_path.with_extension("part")),
+                            final_path: Some(final_path),
+                        };
+                        guard
+                            .active_transfers
+                            .insert(offer.transfer_id, transfer);
+                        println!(
+                            "{}",
+                            config.theme.log(&format!(
+                                "Receiving {}...",
+                                offer.file_name
+                            ))
+                        );
+                    } else {
+                        println!("{}", config.theme.log("Transfer rejected."));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Handle /file <path> command inside a chat session.
+        if now_in_special && input.starts_with("/file ") {
+            let file_path = input[6..].trim();
+            if file_path.is_empty() {
+                println!("{}", config.theme.error("Usage: /file <path>"));
+                continue;
+            }
+            let path = PathBuf::from(file_path);
+            // Get the active peer.
+            let (peer_nl_id, peer_alias) = {
+                let guard = state.lock().await;
+                match &guard.active {
+                    types::ActiveContext::Peer(id) => {
+                        let alias = guard
+                            .sessions
+                            .get(id)
+                            .map(|s| s.peer_alias.clone())
+                            .unwrap_or_else(|| id.clone());
+                        (id.clone(), alias)
+                    }
+                    _ => {
+                        println!("{}", config.theme.error("Not in a chat session."));
+                        continue;
+                    }
+                }
+            };
+            match chat::send_file_offer(
+                state.clone(),
+                &config,
+                peer_nl_id,
+                peer_alias,
+                path,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    println!(
+                        "{}",
+                        config.theme.error(&format!("File transfer failed: {}", e))
+                    );
+                }
             }
             continue;
         }
@@ -1147,12 +1270,31 @@ async fn start_shell(
                 config::save(&config)?;
             }
 
+            Some(Commands::Downloads) => {
+                let download_dir = resolve_download_dir(&config.download_dir);
+                let file_count = std::fs::read_dir(&download_dir)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0);
+                println!(
+                    "{}",
+                    config.theme.log(&format!(
+                        "Download directory: {}",
+                        download_dir.display()
+                    ))
+                );
+                println!(
+                    "{}",
+                    config.theme.log(&format!("Files in download directory: {}", file_count))
+                );
+            }
+
             Some(Commands::Help) => {
                 println!("\n{}", config.theme.log("Commands:"));
                 println!("  {} - Initialize/reinitialize your identity", "\x1B[37minit\x1B[0m");
                 println!("  {} - Show your NL-ID and fingerprint", "\x1B[37mfingerprint\x1B[0m");
                 println!("  {} <name> - Change your display name", "\x1B[37mset-display-name\x1B[0m");
                 println!("  {} <theme> - Set theme (default/matrix/nord/dracula/mist)", "\x1B[37mtheme\x1B[0m");
+                println!("  {} - Show download directory and file count", "\\x1B[37mdownloads\\x1B[0m");
                 println!("  {} <nl-id> <alias> <tor-address> - Add a contact", "\x1B[37mcontact add\x1B[0m");
                 println!("  {} <alias> - Delete a contact", "\x1B[37mcontact delete\x1B[0m");
                 println!("  {} - List all contacts", "\x1B[37mcontact list\x1B[0m");

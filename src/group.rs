@@ -224,6 +224,7 @@ mod tests {
             private_key_encrypted: Vec::new(),
             public_key: Vec::new(),
             tor_address: None,
+            download_dir: None,
             contacts: HashMap::new(),
             theme: crate::theme::Theme::default(),
             groups: HashMap::new(),
