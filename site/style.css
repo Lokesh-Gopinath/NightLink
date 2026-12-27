@@ -1,0 +1,767 @@
+/* NightLink documentation site, following the Hagane docs layout. */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  color-scheme: dark;
+  --brand: #62c5d5;
+  --brand-glow: #c7f0ff;
+  --background: #000000;
+  --sidebar: #161617;
+  --card: #383d43;
+  --border: #42484e;
+  --border-light: #4e555c;
+  --text: #ffffff;
+  --muted: #91a8b2;
+  --code: #272c31;
+  --ascii: #034845;
+  --blue: #62c5d5;
+  --sidebar-width: 290px;
+  --header-height: 60px;
+  --content-width: 900px;
+}
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: calc(var(--header-height) + 18px);
+  font-size: 16px;
+}
+
+body {
+  background: var(--background);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  line-height: 1.7;
+}
+
+a {
+  color: var(--brand-glow);
+  text-decoration: none;
+}
+
+a:hover {
+  color: #fff;
+  text-decoration: underline;
+}
+
+.site-header {
+  position: fixed;
+  z-index: 100;
+  inset: 0 0 auto;
+  display: flex;
+  height: var(--header-height);
+  align-items: center;
+  gap: 16px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+
+.logo {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-decoration: none;
+}
+
+.logo-mark {
+  color: var(--brand);
+  font-family: "Cascadia Code", "Courier New", monospace;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  text-shadow: 0 0 12px rgb(98 197 213 / 40%);
+}
+
+.logo-tag {
+  padding-left: 12px;
+  border-left: 1px solid var(--border-light);
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.5px;
+}
+
+.header-spacer {
+  flex: 1;
+}
+
+.header-github-icon {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+}
+
+.header-github-icon img {
+  width: 19px;
+  height: 19px;
+  filter: invert(1);
+}
+
+.header-version {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--code);
+  color: var(--muted);
+  font-family: "Cascadia Code", "Courier New", monospace;
+  font-size: 12px;
+}
+
+.download-wrapper {
+  position: relative;
+}
+
+.header-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--brand);
+  color: var(--background);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: inherit;
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+.header-download:hover,
+.download-wrapper.open .header-download {
+  background: var(--brand-glow);
+  box-shadow: 0 0 14px rgb(98 197 213 / 35%);
+}
+
+.download-menu {
+  position: absolute;
+  z-index: 200;
+  top: calc(100% + 8px);
+  right: 0;
+  display: none;
+  width: min(340px, calc(100vw - 24px));
+  max-height: min(254px, calc(100vh - var(--header-height) - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: var(--sidebar);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 60%);
+  scrollbar-color: #3b3b3b transparent;
+  scrollbar-width: thin;
+}
+
+.download-menu::-webkit-scrollbar {
+  width: 5px;
+}
+
+.download-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.download-menu::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #3b3b3b;
+}
+
+.download-menu::-webkit-scrollbar-thumb:hover {
+  background: #4e7278;
+}
+
+.download-menu::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.download-wrapper.open .download-menu {
+  display: block;
+}
+
+.download-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  gap: 14px;
+  padding: 10px 15px;
+  color: var(--text);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.download-menu-item:hover {
+  background: var(--card);
+  color: #fff;
+  text-decoration: none;
+}
+
+.download-tag {
+  overflow: hidden;
+  font-family: "Cascadia Code", "Courier New", monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-meta {
+  flex: 0 0 auto;
+  color: var(--brand-glow);
+  font-size: 11px;
+}
+
+.download-badge {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgb(98 197 213 / 18%);
+  color: var(--brand-glow);
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 9px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.download-menu-state {
+  padding: 10px 15px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.download-retry {
+  margin-left: 5px;
+  border: 0;
+  background: none;
+  color: var(--brand-glow);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+}
+
+.mobile-menu-btn {
+  display: none;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 16px;
+}
+
+.layout {
+  display: flex;
+  min-height: calc(100vh - var(--header-height));
+  margin-top: var(--header-height);
+}
+
+.sidebar {
+  position: sticky;
+  top: var(--header-height);
+  width: var(--sidebar-width);
+  min-width: var(--sidebar-width);
+  height: calc(100vh - var(--header-height));
+  overflow: auto;
+  padding: 16px 0 40px;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar);
+  scrollbar-color: var(--border-light) transparent;
+  scrollbar-width: thin;
+}
+
+.sidebar-search {
+  padding: 0 18px 16px 20px;
+}
+
+.sidebar-search label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.sidebar-search input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: 5px;
+  outline: none;
+  background: var(--code);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.sidebar-search input:focus {
+  border-color: var(--brand);
+}
+
+.sidebar ul {
+  list-style: none;
+}
+
+.nav-top {
+  padding-bottom: 8px;
+}
+
+.nav-group {
+  border-top: 1px solid var(--border);
+}
+
+.nav-group-btn {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 18px 10px 20px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-group-btn:hover {
+  background: rgb(255 255 255 / 3%);
+}
+
+.nav-group-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+
+.nav-chevron {
+  display: inline-block;
+  font-size: 11px;
+  transition: transform 0.2s;
+}
+
+.nav-group.collapsed .nav-chevron {
+  transform: rotate(-90deg);
+}
+
+.nav-group-body {
+  max-height: 1200px;
+  overflow: hidden;
+  transition: max-height 0.25s ease;
+}
+
+.nav-group.collapsed .nav-group-body {
+  max-height: 0;
+}
+
+.nav-group-body > ul {
+  padding: 2px 0 8px;
+}
+
+.nav-link {
+  display: block;
+  overflow: hidden;
+  padding: 6px 20px 6px 28px;
+  border-left: 2px solid transparent;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  white-space: nowrap;
+}
+
+.nav-link:hover {
+  border-left-color: var(--border-light);
+  background: rgb(98 197 213 / 6%);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.nav-link.active {
+  border-left-color: var(--brand);
+  background: rgb(98 197 213 / 10%);
+  color: var(--brand-glow);
+  font-weight: 600;
+}
+
+.nav-sub {
+  padding: 0;
+}
+
+.nav-sub .nav-link {
+  padding-left: 40px;
+  color: #718992;
+  font-size: 12px;
+}
+
+.nav-top .nav-link {
+  padding-left: 20px;
+  font-weight: 600;
+}
+
+.content {
+  width: min(100%, calc(var(--content-width) + 112px));
+  min-width: 0;
+  padding: 52px 56px 80px;
+}
+
+.doc-section {
+  display: none;
+  max-width: var(--content-width);
+  margin: 0 auto;
+  scroll-margin-top: calc(var(--header-height) + 18px);
+}
+
+.doc-section.active {
+  display: block;
+}
+
+.doc-section + .doc-section {
+  padding-top: 48px;
+  border-top: 1px solid rgb(98 197 213 / 18%);
+}
+
+h1 {
+  margin-bottom: 12px;
+  color: var(--text);
+  font-size: 2.2rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+h2 {
+  margin: 48px 0 16px;
+  padding: 0 0 10px 13px;
+  border-bottom: 1px solid rgb(98 197 213 / 22%);
+  border-left: 3px solid var(--brand);
+  color: var(--text);
+  font-size: 1.45rem;
+  font-weight: 700;
+  line-height: 1.35;
+  scroll-margin-top: calc(var(--header-height) + 18px);
+}
+
+h3 {
+  margin: 32px 0 12px;
+  color: var(--brand);
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+h4 {
+  margin: 24px 0 8px;
+  color: var(--muted);
+  font-size: 0.95rem;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+p {
+  margin-bottom: 14px;
+}
+
+strong {
+  color: #eee;
+}
+
+.content ul,
+.content ol {
+  margin-bottom: 14px;
+  padding-left: 22px;
+}
+
+.content li {
+  margin-bottom: 5px;
+}
+
+blockquote {
+  margin: 20px 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--blue);
+  border-radius: 0 6px 6px 0;
+  background: rgb(98 197 213 / 7%);
+  font-size: 0.92rem;
+}
+
+code {
+  padding: 1px 6px;
+  border: 1px solid #1e1e1e;
+  border-radius: 4px;
+  background: var(--code);
+  color: var(--brand-glow);
+  font-family: "Cascadia Code", "Fira Code", "Courier New", monospace;
+  font-size: 0.85em;
+}
+
+pre {
+  position: relative;
+  overflow-x: auto;
+  margin: 16px 0 22px;
+  padding: 18px 20px;
+  border: 1px solid #1e1e1e;
+  border-radius: 8px;
+  background: var(--code);
+}
+
+pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 0.88rem;
+  line-height: 1.65;
+}
+
+.intro-ascii-art {
+  float: right;
+  margin: 0 0 24px 40px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--ascii);
+  font-family: "Cascadia Code", "Courier New", monospace;
+  font-size: 8px;
+  line-height: 1.35;
+  text-shadow: 0 0 12px rgb(3 72 69 / 45%);
+  white-space: pre;
+  user-select: none;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 16px 0 22px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+th,
+td {
+  padding: 9px 14px;
+  border-bottom: 1px solid #1e1e1e;
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  background: var(--card);
+  color: #ccc;
+  white-space: nowrap;
+}
+
+tbody tr:hover {
+  background: rgb(255 255 255 / 2.5%);
+}
+
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: var(--content-width);
+  margin: 56px auto 0;
+  padding-top: 28px;
+  border-top: 1px solid var(--border);
+}
+
+.pagination-btn {
+  display: inline-flex;
+  flex: 1 1 0;
+  max-width: 380px;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.pagination-btn:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: rgb(98 197 213 / 6%);
+}
+
+.pagination-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.pagination-btn.next {
+  justify-content: flex-end;
+}
+
+.pag-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pagination-btn.next .pag-label {
+  text-align: right;
+}
+
+.pag-hint {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+}
+
+.pag-title {
+  display: block;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pagination-btn:hover:not(:disabled) .pag-title {
+  color: var(--brand-glow);
+}
+
+.pag-arrow {
+  flex: 0 0 auto;
+  color: var(--brand);
+  font-size: 18px;
+}
+
+.pagination-info {
+  flex: 0 0 auto;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-family: "Cascadia Code", "Fira Code", "Courier New", monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.site-footer {
+  max-width: var(--content-width);
+  margin: 0 auto;
+  padding: 32px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.site-footer p {
+  margin-bottom: 4px;
+}
+
+@media (max-width: 900px) {
+  .sidebar {
+    position: fixed;
+    z-index: 90;
+    top: var(--header-height);
+    bottom: 0;
+    left: 0;
+    display: none;
+    height: auto;
+    box-shadow: 8px 0 24px rgb(0 0 0 / 35%);
+  }
+
+  .sidebar.open {
+    display: block;
+  }
+
+  .content {
+    width: 100%;
+    padding: 32px 24px 70px;
+  }
+
+  .mobile-menu-btn {
+    display: block;
+  }
+
+  h1 {
+    font-size: 1.75rem;
+  }
+
+  h2 {
+    font-size: 1.25rem;
+  }
+
+  .intro-ascii-art {
+    float: none;
+    width: max-content;
+    max-width: 100%;
+    margin: 0 auto 24px;
+    font-size: clamp(4px, 1.1vw, 8px);
+  }
+}
+
+@media (max-width: 600px) {
+  .pagination {
+    gap: 8px;
+    margin-top: 40px;
+    padding-top: 20px;
+  }
+
+  .pagination-btn {
+    gap: 7px;
+    padding: 8px;
+  }
+
+  .pag-hint {
+    font-size: 9px;
+  }
+
+  .pag-title {
+    font-size: 12px;
+  }
+
+  .pag-arrow {
+    font-size: 15px;
+  }
+
+  .pagination-info {
+    padding: 6px;
+    font-size: 10px;
+  }
+
+  .site-header {
+    gap: 10px;
+    padding: 0 12px;
+  }
+
+  .logo-tag {
+    display: none;
+  }
+
+  .header-download {
+    gap: 4px;
+    padding: 3px 9px;
+  }
+
+  .content {
+    padding: 24px 16px 56px;
+  }
+
+  .doc-section + .doc-section {
+    padding-top: 32px;
+  }
+}

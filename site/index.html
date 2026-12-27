@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="NightLink Tor messenger documentation">
+  <title>NightLink Documentation</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="script.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <button class="mobile-menu-btn" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle navigation">
+      <span aria-hidden="true">&#9776;</span>
+    </button>
+    <a class="logo" href="__HOME_ANCHOR__">
+      <span class="logo-mark">NIGHTLINK</span>
+      <span class="logo-tag">TOR MESSENGER DOCS</span>
+    </a>
+    <span class="header-spacer"></span>
+    <a class="header-github-icon" href="https://github.com/Lokesh-Gopinath/NightLink" target="_blank" rel="noopener noreferrer" aria-label="NightLink GitHub repository" title="NightLink on GitHub">
+      <img src="https://github.githubassets.com/favicons/favicon.svg" alt="">
+    </a>
+    <div class="download-wrapper" id="downloadWrapper">
+      <button class="header-download" id="downloadButton" type="button" aria-expanded="false" aria-controls="downloadMenu">
+        <span aria-hidden="true">&#8595;</span> Download
+      </button>
+      <div class="download-menu" id="downloadMenu" role="list" aria-label="Available NightLink versions">
+        <p class="download-menu-state" id="downloadState" role="status">Open to load available versions&hellip;</p>
+      </div>
+    </div>
+    <span class="header-version">v__VERSION__</span>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-search">
+        <label for="nav-search">Search documentation</label>
+        <input id="nav-search" type="search" placeholder="Find a guide or section">
+      </div>
+      <nav aria-label="Documentation navigation">
+        __SIDEBAR__
+      </nav>
+    </aside>
+
+    <main class="content" id="main-content">
+      __SECTIONS__
+      <nav class="pagination" id="pagination" aria-label="Guide pagination">
+        <button class="pagination-btn prev" id="pagePrevious" type="button" disabled>
+          <span class="pag-arrow" aria-hidden="true">&#8592;</span>
+          <span class="pag-label">
+            <span class="pag-hint">Previous</span>
+            <span class="pag-title" id="previousTitle"></span>
+          </span>
+        </button>
+        <span class="pagination-info" id="pageInfo" aria-live="polite"></span>
+        <button class="pagination-btn next" id="pageNext" type="button">
+          <span class="pag-label">
+            <span class="pag-hint">Next</span>
+            <span class="pag-title" id="nextTitle"></span>
+          </span>
+          <span class="pag-arrow" aria-hidden="true">&#8594;</span>
+        </button>
+      </nav>
+      <footer class="site-footer">
+        <p>NightLink Documentation <span aria-hidden="true">&middot;</span> v__VERSION__</p>
+        <p>Generated from the Markdown guides in <code>docs/</code>.</p>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

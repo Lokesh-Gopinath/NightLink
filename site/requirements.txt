@@ -1,0 +1,2 @@
+Markdown>=3.7,<4
+tomli>=2; python_version < "3.11"
