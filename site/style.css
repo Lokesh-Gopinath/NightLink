@@ -530,6 +530,7 @@ pre code {
   font-family: "Cascadia Code", "Courier New", monospace;
   font-size: 8px;
   line-height: 1.35;
+  text-shadow: 0 0 12px rgb(3 72 69 / 45%);
   white-space: pre;
   user-select: none;
 }
