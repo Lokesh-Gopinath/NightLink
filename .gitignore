@@ -14,3 +14,12 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# venv
+.venv/*
+.venv
+.venv/
+
+# cache
+__pycache__/
+site/__pycache__/
