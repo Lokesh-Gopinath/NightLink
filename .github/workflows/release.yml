@@ -71,7 +71,7 @@ jobs:
       - name: Create release ZIP
         run: |
           $version = $env:GITHUB_REF -replace 'refs/tags/v', ''
-          Compress-Archive -Path "target\release\nite-CLi.exe", "target\release\tor.exe", "README.md", "LICENSE", "docs" -DestinationPath "NightLink-v$version.zip"
+          Compress-Archive -Path "target\release\nite-CLi.exe", "target\release\tor.exe", "README.md", "LICENSE" -DestinationPath "NightLink-v$version.zip"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v1
