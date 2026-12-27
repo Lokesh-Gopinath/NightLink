@@ -77,7 +77,7 @@ jobs:
         uses: softprops/action-gh-release@v1
         with:
           files: NightLink-v*.zip
-          name: NightLink ${{ github.ref_name }} - Stable Release
+          name: NightLink ${{ github.ref_name }} - First Stable Release
           body_path: docs/releases/${{ github.ref_name }}.md
           generate_release_notes: false
           tag_name: ${{ github.ref_name }}
