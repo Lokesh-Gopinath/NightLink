@@ -71,15 +71,15 @@ jobs:
       - name: Create release ZIP
         run: |
           $version = $env:GITHUB_REF -replace 'refs/tags/v', ''
-          Compress-Archive -Path "target\release\nite.exe", "target\release\tor.exe", "README.md" -DestinationPath "NightLink-v$version.zip"
+          Compress-Archive -Path "target\release\nite-CLi.exe", "target\release\tor.exe", "README.md", "LICENSE", "docs" -DestinationPath "NightLink-v$version.zip"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v1
         with:
           files: NightLink-v*.zip
-          generate_release_notes: true
+          name: NightLink ${{ github.ref_name }} - Stable Release
+          body_path: docs/releases/${{ github.ref_name }}.md
+          generate_release_notes: false
           tag_name: ${{ github.ref_name }}
-          # Note: no `name:` here — the release keeps whatever title the
-          # maintainer set when creating it (e.g. a descriptive feature title).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::group::Group;
+use crate::group::{Group, GroupSnapshot};
 use crate::theme::Theme;
 use crate::transfer::{ActiveTransfer, PendingFileOffer, TransferId};
 
@@ -68,6 +68,10 @@ pub struct PendingConnection {
     pub peer_ed25519_public: Option<Vec<u8>>,
     /// Ed25519 signature (64 bytes) over the peer's ephemeral X25519 key.
     pub peer_eph_signature: Option<Vec<u8>>,
+    /// Group invitation carried by this connection request, if any.
+    pub group_invite: Option<GroupSnapshot>,
+    /// Group mesh connection authorized by a previously accepted invitation.
+    pub mesh_group_id: Option<String>,
 }
 
 /// An active one-to-one chat session. The write half is shared between the
@@ -117,6 +121,22 @@ pub enum ActiveContext {
     Group(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum GroupNoticeKind {
+    ChatRequested,
+    ChatOpened,
+    ChatClosed,
+    MemberLeft,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingGroupNotice {
+    pub peer_nl_id: String,
+    pub peer_alias: String,
+    pub group_id: String,
+    pub kind: GroupNoticeKind,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     /// Open encrypted sessions, keyed by peer NL-ID (a group chat keeps one
@@ -124,12 +144,19 @@ pub struct AppState {
     pub sessions: HashMap<String, ChatSession>,
     /// Where the user's typed input currently goes.
     pub active: ActiveContext,
+    /// Group members currently viewing each group.
+    pub group_presence: HashMap<String, HashSet<String>>,
     pub pending_connections: Vec<PendingConnection>, // Pending connection requests
-    pub is_tor_ready: bool,
     /// Active file transfers, keyed by transfer ID.
     pub active_transfers: HashMap<TransferId, ActiveTransfer>,
     /// A pending file offer waiting for the user to accept or reject.
     pub pending_file_offer: Option<PendingFileOffer>,
+    /// Group rosters received over encrypted peer sessions, applied by the shell.
+    pub pending_group_syncs: Vec<(String, GroupSnapshot)>,
+    /// Invitations received over an existing encrypted peer session.
+    pub pending_group_invites: Vec<(String, GroupSnapshot)>,
+    /// Group chat requests, presence, and membership notices from peers.
+    pub pending_group_notices: Vec<PendingGroupNotice>,
 }
 
 impl AppState {
@@ -137,10 +164,13 @@ impl AppState {
         Self {
             sessions: HashMap::new(),
             active: ActiveContext::None,
+            group_presence: HashMap::new(),
             pending_connections: Vec::new(),
-            is_tor_ready: false,
             active_transfers: HashMap::new(),
             pending_file_offer: None,
+            pending_group_syncs: Vec::new(),
+            pending_group_invites: Vec::new(),
+            pending_group_notices: Vec::new(),
         }
     }
 }
@@ -153,10 +183,11 @@ pub fn get_config_dir() -> PathBuf {
 }
 
 pub fn format_nl_id(public_key: &[u8]) -> String {
-    use sha2::{Sha256, Digest};
+    use sha2::{Digest, Sha256};
     let hash = Sha256::digest(public_key);
     let hex_str = hex::encode(&hash[..12]);
-    let formatted = hex_str.chars()
+    let formatted = hex_str
+        .chars()
         .collect::<Vec<_>>()
         .chunks(4)
         .map(|c| c.iter().collect::<String>())

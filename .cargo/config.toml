@@ -1,4 +1,4 @@
-# Statically link the MSVC C runtime so nite.exe runs standalone
+# Statically link the MSVC C runtime so nite-CLi.exe runs standalone
 # (no VCRUNTIME140.dll / MSVCP140.dll dependency on clean Windows installs).
 #
 # NOTE: the correct mechanism is the `crt-static` target feature; passing
