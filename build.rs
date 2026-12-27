@@ -26,7 +26,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 fn main() {
     if cfg!(target_os = "windows") {
         // Re-run whenever the icon, the resource script or this script change.
-        println!("cargo:rerun-if-changed=assets/logo/NL.ico");
+        println!("cargo:rerun-if-changed=assets/logo/NL-CLi.ico");
         println!("cargo:rerun-if-changed=assets/logo/nite.rc");
         println!("cargo:rerun-if-changed=build.rs");
 
@@ -37,7 +37,7 @@ fn main() {
         let target = std::env::var("TARGET").unwrap_or_default();
         let is_msvc = target.ends_with("-msvc");
 
-        // Compile assets/logo/nite.rc (IDI_ICON1 ICON "NL.ico") and pass the
+        // Compile assets/logo/nite.rc (IDI_ICON1 ICON "NL-CLi.ico") and pass the
         // result DIRECTLY to the linker. Linking it directly (instead of via
         // a static library) is essential: archive members that define no
         // symbols are never pulled into the link, which silently dropped the
@@ -50,7 +50,7 @@ fn main() {
                     .args(["/nologo", "/fo"])
                     .arg(&out_res)
                     .arg(&rc_file)
-                    // CWD = the .rc folder so `ICON "NL.ico"` always resolves.
+                    // CWD = the .rc folder so `ICON "NL-CLi.ico"` always resolves.
                     .current_dir(&rc_dir)
                     .status()
                     .map(|s| s.success() && out_res.is_file())
@@ -84,7 +84,11 @@ fn main() {
         if let Some(res) = compiled {
             let via = if is_msvc { "rc.exe" } else { "windres" };
             println!("cargo:rustc-link-arg={}", res.display());
-            println!("cargo:warning=icon embedded via {} ({})", via, res.display());
+            println!(
+                "cargo:warning=icon embedded via {} ({})",
+                via,
+                res.display()
+            );
             return;
         }
         println!(
@@ -93,9 +97,9 @@ fn main() {
 
         // Last-resort fallback: winres.
         let mut res = winres::WindowsResource::new();
-        res.set_icon("assets/logo/NL.ico");
+        res.set_icon("assets/logo/NL-CLi.ico");
         if let Err(e) = res.compile() {
-            panic!("failed to embed application icon: {}", e);
+            panic!("failed to embed application icon: {e}");
         }
     }
 }

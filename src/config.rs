@@ -3,11 +3,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto;
 use crate::theme::Theme;
-use crate::types::{get_config_dir, get_config_path, Config, Contact, Error, format_nl_id};
+use crate::types::{format_nl_id, get_config_dir, get_config_path, Config, Contact, Error};
 
 /// Legacy config format for backward compatibility
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,97 +35,54 @@ struct LegacyContact {
     public_key: Option<Vec<u8>>,
 }
 
-fn prompt_line(prompt: &str) -> Result<String, Error> {
-    print!("{}", prompt);
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    Ok(input.trim().to_string())
-}
-
-/// Prompt for a secret, printing `*` for every character typed.
-///
-/// On Windows the console is switched to raw input read via the Win32 console
-/// API so each key press can be echoed as a single `*` (backspace erases the
-/// last `*`). On non-Windows platforms `rpassword` reads the secret blindly.
+/// Read a secret without echoing its characters, showing one asterisk per key.
 pub fn prompt_masked(prompt: &str) -> Result<String, Error> {
-    #[cfg(windows)]
-    {
-        prompt_masked_windows(prompt)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(rpassword::prompt_password(prompt)?)
-    }
-}
+    enable_raw_mode()?;
+    let result = (|| -> Result<String, Error> {
+        let mut stdout = io::stdout();
+        write!(stdout, "{}", prompt)?;
+        stdout.flush()?;
 
-/// Windows implementation of `prompt_masked` using the raw console API.
-#[cfg(windows)]
-fn prompt_masked_windows(prompt: &str) -> Result<String, Error> {
-    use windows_sys::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, ReadConsoleInputW, SetConsoleMode,
-        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD,
-        STD_INPUT_HANDLE,
-    };
-
-    print!("{}", prompt);
-    io::stdout().flush()?;
-
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        // If stdin is redirected (no console), fall back to a plain read.
-        let mut mode: u32 = 0;
-        if GetConsoleMode(handle, &mut mode) == 0 {
-            let _ = mode;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            return Ok(line.trim_end_matches(['\r', '\n']).to_string());
-        }
-        let previous = mode;
-        // Disable line input + echo so we can render the masked output.
-        SetConsoleMode(handle, previous & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT));
-
-        let mut passphrase = String::new();
-        'input: loop {
-            let mut record = std::mem::zeroed::<INPUT_RECORD>();
-            let mut num_read: u32 = 0;
-            if ReadConsoleInputW(handle, &mut record, 1, &mut num_read) == 0 || num_read == 0 {
-                continue;
-            }
-            if record.EventType as u32 != KEY_EVENT {
-                continue;
-            }
-            let key: KEY_EVENT_RECORD = record.Event.KeyEvent;
-            if key.bKeyDown == 0 {
-                continue;
-            }
-            // VK_RETURN = 0x0D, VK_BACK = 0x08
-            if key.wVirtualKeyCode == 0x0D {
-                break 'input;
-            }
-            if key.wVirtualKeyCode == 0x08 {
-                if !passphrase.is_empty() {
-                    passphrase.pop();
-                    print!("\x08 \x08");
-                    io::stdout().flush()?;
+        let mut secret = String::new();
+        loop {
+            let key = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => key,
+                _ => continue,
+            };
+            match key.code {
+                KeyCode::Enter => break,
+                KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "passphrase entry interrupted",
+                    )
+                    .into());
                 }
-                continue;
-            }
-            let ch = key.uChar.UnicodeChar;
-            if ch != 0 {
-                if let Some(c) = char::from_u32(ch as u32) {
-                    if !c.is_control() {
-                        passphrase.push(c);
-                        print!("*");
-                        io::stdout().flush()?;
-                    }
+                KeyCode::Char(character)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    secret.push(character);
+                    write!(stdout, "*")?;
+                    stdout.flush()?;
                 }
+                KeyCode::Backspace if secret.pop().is_some() => {
+                    write!(stdout, "\x08 \x08")?;
+                    stdout.flush()?;
+                }
+                _ => {}
             }
         }
-        SetConsoleMode(handle, previous);
-        println!();
-        Ok(passphrase)
+
+        write!(stdout, "\r\x1B[2K")?;
+        stdout.flush()?;
+        Ok(secret)
+    })();
+    let restore_result = disable_raw_mode();
+    match (result, restore_result) {
+        (Ok(secret), Ok(())) => Ok(secret),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
     }
 }
 
@@ -152,43 +111,6 @@ pub fn remove_contact_by_alias(config: &mut Config, alias: &str) -> Result<bool,
     };
     config.contacts.remove(&nl_id);
     Ok(true)
-}
-
-pub fn initialize() -> Result<Config, Error> {
-    let config_dir = get_config_dir();
-    fs::create_dir_all(&config_dir)?;
-
-    let (signing_key, verifying_key) = crypto::generate_keypair();
-    let nl_id = format_nl_id(&verifying_key.to_bytes());
-
-    println!("[nite] First run setup");
-    println!("[nite] Your NightLink ID: {}", nl_id);
-
-    let display_name = prompt_line("[nite] Display name (default: anonymous): ")?;
-    let display_name = if display_name.is_empty() {
-        "anonymous".to_string()
-    } else {
-        display_name
-    };
-
-    let passphrase = prompt_masked("[nite] Passphrase to encrypt private key: ")?;
-    let encrypted_key = crypto::encrypt_private_key(&signing_key.to_bytes(), &passphrase)?;
-
-    let config = Config {
-        nl_id,
-        display_name,
-        private_key_encrypted: encrypted_key,
-        public_key: verifying_key.to_bytes().to_vec(),
-        tor_address: None,
-        download_dir: None,
-        contacts: HashMap::new(),
-        groups: HashMap::new(),
-        theme: Theme::default(),
-    };
-
-    save(&config)?;
-    println!("[nite] Initialization complete");
-    Ok(config)
 }
 
 pub fn initialize_silent() -> Result<(Config, String), Error> {
@@ -223,15 +145,9 @@ pub fn initialize_silent() -> Result<(Config, String), Error> {
             Err(e) => return Err(e.into()),
         }
     }
-    Err(anyhow::anyhow!("Config file is locked. Close other nite.exe instances."))
-}
-
-pub fn reinitialize() -> Result<Config, Error> {
-    let config_dir = get_config_dir();
-    if config_dir.exists() {
-        fs::remove_dir_all(&config_dir)?;
-    }
-    initialize()
+    Err(anyhow::anyhow!(
+        "Config file is locked. Close other nite-CLi.exe instances."
+    ))
 }
 
 pub fn load() -> Result<Config, Error> {
@@ -257,8 +173,10 @@ pub fn load() -> Result<Config, Error> {
             );
         }
 
-        let private_key_encrypted = if let (Some(salt), Some(nonce)) = (&legacy.salt, &legacy.nonce) {
-            let mut blob = Vec::with_capacity(salt.len() + nonce.len() + legacy.private_key_encrypted.len());
+        let private_key_encrypted = if let (Some(salt), Some(nonce)) = (&legacy.salt, &legacy.nonce)
+        {
+            let mut blob =
+                Vec::with_capacity(salt.len() + nonce.len() + legacy.private_key_encrypted.len());
             blob.extend_from_slice(salt);
             blob.extend_from_slice(nonce);
             blob.extend_from_slice(&legacy.private_key_encrypted);
@@ -296,61 +214,6 @@ pub fn save(config: &Config) -> Result<(), Error> {
     fs::create_dir_all(get_config_dir())?;
     fs::write(get_config_path(), toml::to_string(config)?)?;
     Ok(())
-}
-
-pub fn print_fingerprint(config: &Config) -> Result<(), Error> {
-    let fingerprint = config
-        .public_key
-        .iter()
-        .take(8)
-        .map(|b| format!("{:02x}", b))
-        .collect::<Vec<_>>()
-        .join(":");
-    println!("[nite] NightLink ID: {}", config.nl_id);
-    println!("[nite] Display name: {}", config.display_name);
-    println!("[nite] Fingerprint: {}", fingerprint);
-    println!("[nite] Transport: tor");
-    if let Some(addr) = &config.tor_address {
-        println!("[nite] Tor address: {}", addr);
-    }
-    Ok(())
-}
-
-pub fn add_contact(
-    config: &mut Config,
-    nl_id: String,
-    alias: String,
-    tor_address: String,
-    public_key: Vec<u8>,
-) -> Result<(), Error> {
-    config.contacts.insert(nl_id.clone(), Contact {
-        nl_id: nl_id.clone(),
-        alias,
-        tor_address,
-        public_key,
-    });
-    save(config)?;
-    println!("[nite] Contact saved: {}", nl_id);
-    Ok(())
-}
-
-pub fn list_contacts(config: &Config) {
-    if config.contacts.is_empty() {
-        println!("[nite] No contacts");
-        return;
-    }
-
-    println!("[nite] Contacts:");
-    for (nl_id, contact) in &config.contacts {
-        println!("[nite]   {} ({}) -> {}", contact.alias, nl_id, contact.tor_address);
-    }
-}
-
-pub fn get_alias_for_nl_id(config: &Config, nl_id: &str) -> Option<String> {
-    config
-        .contacts
-        .get(nl_id)
-        .map(|contact| contact.alias.clone())
 }
 
 #[cfg(test)]

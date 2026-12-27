@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::types::Config;
+use crate::types::{Config, Contact};
 
 /// Maximum number of members per group.
 pub const MAX_MEMBERS: usize = 50;
@@ -26,6 +26,54 @@ pub struct Group {
     pub members: HashSet<String>,
     /// Unix timestamp (seconds) of creation.
     pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSnapshot {
+    pub id: String,
+    pub name: String,
+    pub creator: String,
+    pub members: Vec<String>,
+    pub contacts: Vec<Contact>,
+}
+
+pub fn encode_snapshot(snapshot: &GroupSnapshot) -> Result<String> {
+    Ok(hex::encode(toml::to_string(snapshot)?))
+}
+
+pub fn decode_snapshot(encoded: &str) -> Result<GroupSnapshot> {
+    let bytes = hex::decode(encoded)?;
+    Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
+}
+
+pub fn snapshot(config: &Config, group_id: &str, self_contact: Contact) -> Result<GroupSnapshot> {
+    let group = config
+        .groups
+        .get(group_id)
+        .ok_or_else(|| anyhow!("Group {} not found", group_id))?;
+    let mut members: Vec<String> = group.members.iter().cloned().collect();
+    members.sort();
+
+    let mut contacts = Vec::with_capacity(members.len());
+    for member in &members {
+        if member == &config.nl_id {
+            contacts.push(self_contact.clone());
+        } else {
+            contacts.push(
+                config.contacts.get(member).cloned().ok_or_else(|| {
+                    anyhow!("Missing contact details for group member {}", member)
+                })?,
+            );
+        }
+    }
+
+    Ok(GroupSnapshot {
+        id: group.id.clone(),
+        name: group.name.clone(),
+        creator: group.creator.clone(),
+        members,
+        contacts,
+    })
 }
 
 impl Group {
@@ -115,45 +163,35 @@ pub fn create(config: &mut Config, name: &str, creator: &str) -> Result<Group> {
     Ok(group)
 }
 
-/// Join a group by ID. If the group already exists locally this only (re-)
-/// adds ourselves; otherwise a local entry is created — pass `name` when the
-/// inviter told you the display name, it stays empty otherwise and messages
-/// then show the raw group ID.
+/// A group ID is not a membership credential; joining requires an invitation.
 pub fn join(
-    config: &mut Config,
+    _config: &mut Config,
     group_id: &str,
-    name: Option<&str>,
-    self_id: &str,
+    _name: Option<&str>,
+    _self_id: &str,
 ) -> Result<String> {
     validate_group_id(group_id)?;
-    let display = match config.groups.get_mut(group_id) {
-        Some(group) => {
-            ensure_member_slot(group, self_id)?;
-            group.members.insert(self_id.to_string());
-            group.display_name().to_string()
-        }
-        None => {
-            if let Some(n) = name {
-                validate_group_name(n)?;
-            }
-            let group = Group::with_id(group_id.to_string(), name.unwrap_or(""), self_id);
-            let display = group.display_name().to_string();
-            config.groups.insert(group_id.to_string(), group);
-            display
-        }
-    };
-    Ok(display)
+    Err(anyhow!(
+        "A group ID alone cannot add you to {}. Ask the creator to invite your saved contact.",
+        group_id
+    ))
 }
 
-/// Leave a group. Returns `true` when this was the last member and the group
-/// entry was removed entirely.
+/// Leave a group. The group is removed locally if its creator leaves or if
+/// this was its last member.
 pub fn leave(config: &mut Config, group_id: &str, self_id: &str) -> Result<bool> {
-    let group = config
-        .groups
-        .get_mut(group_id)
-        .ok_or_else(|| anyhow!("Group {} not found", group_id))?;
-    group.members.remove(self_id);
-    let removed = group.members.is_empty();
+    let removed = {
+        let group = config
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| anyhow!("Group {} not found", group_id))?;
+        if group.creator == self_id {
+            true
+        } else {
+            group.members.remove(self_id);
+            group.members.is_empty()
+        }
+    };
     if removed {
         config.groups.remove(group_id);
     }
@@ -174,6 +212,66 @@ pub fn add_member(config: &mut Config, group_id: &str, member: &str) -> Result<(
             member,
             group.display_name()
         ));
+    }
+    Ok(())
+}
+
+/// Apply a roster received from a member of a group.
+pub fn apply_snapshot(config: &mut Config, snapshot: &GroupSnapshot, self_id: &str) -> Result<()> {
+    validate_group_id(&snapshot.id)?;
+    validate_group_name(&snapshot.name)?;
+    if snapshot.members.len() > MAX_MEMBERS {
+        return Err(anyhow!("Group is full (max {} members)", MAX_MEMBERS));
+    }
+    if !snapshot.members.contains(&snapshot.creator) {
+        return Err(anyhow!("Group roster does not include its creator"));
+    }
+
+    if let Some(existing) = config.groups.get(&snapshot.id) {
+        if existing.creator != snapshot.creator {
+            return Err(anyhow!("Group creator does not match the saved group"));
+        }
+    }
+
+    {
+        let group = config
+            .groups
+            .entry(snapshot.id.clone())
+            .or_insert_with(|| Group {
+                id: snapshot.id.clone(),
+                name: snapshot.name.clone(),
+                creator: snapshot.creator.clone(),
+                members: HashSet::new(),
+                created_at: unix_now(),
+            });
+        group.members.extend(snapshot.members.iter().cloned());
+        group.members.insert(self_id.to_string());
+    }
+
+    for contact in &snapshot.contacts {
+        if contact.nl_id == self_id
+            || (!snapshot.members.contains(&contact.nl_id) && contact.nl_id != snapshot.creator)
+        {
+            continue;
+        }
+        let alias_conflict = config
+            .contacts
+            .values()
+            .any(|existing| existing.nl_id != contact.nl_id && existing.alias == contact.alias);
+        let mut contact = contact.clone();
+        if alias_conflict {
+            let suffix: String = contact
+                .nl_id
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            contact.alias = format!("{}-{}", contact.alias, suffix);
+        }
+        config.contacts.insert(contact.nl_id.clone(), contact);
     }
     Ok(())
 }
@@ -269,24 +367,45 @@ mod tests {
     }
 
     #[test]
-    fn join_existing_group_keeps_entry_and_adds_self() {
+    fn join_existing_group_requires_invitation() {
         let mut config = fresh_config();
         let group = create(&mut config, "Test Group", SELF).unwrap();
-        let name_before = group.name.clone();
-        join(&mut config, &group.id, Some("Other Name"), PEER).unwrap();
-        let joined = config.groups.get(&group.id).unwrap();
-        assert_eq!(joined.name, name_before, "joining must not rename the group");
-        assert!(joined.members.contains(PEER));
+        assert!(join(&mut config, &group.id, Some("Other Name"), PEER).is_err());
+        assert_eq!(config.groups.get(&group.id).unwrap().members.len(), 1);
     }
 
     #[test]
-    fn join_unknown_group_creates_local_entry() {
+    fn join_unknown_group_does_not_create_local_placeholder() {
         let mut config = fresh_config();
         let id = "NL-GRP-AAAA1234567890AB";
-        join(&mut config, id, None, SELF).unwrap();
-        let group = config.groups.get(id).unwrap();
-        assert_eq!(group.display_name(), id, "unnamed groups fall back to the ID");
-        assert!(group.members.contains(SELF));
+        assert!(join(&mut config, id, None, SELF).is_err());
+        assert!(!config.groups.contains_key(id));
+    }
+
+    #[test]
+    fn applying_invitation_snapshot_adds_self_and_member_contacts() {
+        let mut config = fresh_config();
+        let snapshot = GroupSnapshot {
+            id: "NL-GRP-AAAA1234567890AB".to_string(),
+            name: "Team".to_string(),
+            creator: SELF.to_string(),
+            members: vec![SELF.to_string()],
+            contacts: vec![Contact {
+                nl_id: SELF.to_string(),
+                alias: "creator".to_string(),
+                tor_address: "creator.onion:4444".to_string(),
+                public_key: vec![1; 32],
+            }],
+        };
+        let encoded = encode_snapshot(&snapshot).unwrap();
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded.id, snapshot.id);
+
+        apply_snapshot(&mut config, &decoded, PEER).unwrap();
+        let joined = config.groups.get(&snapshot.id).unwrap();
+        assert!(joined.members.contains(SELF));
+        assert!(joined.members.contains(PEER));
+        assert_eq!(config.contacts.get(SELF).unwrap().alias, "creator");
     }
 
     #[test]
@@ -303,9 +422,19 @@ mod tests {
         let mut config = fresh_config();
         let group = create(&mut config, "Duo", SELF).unwrap();
         add_member(&mut config, &group.id, PEER).unwrap();
-        let removed = leave(&mut config, &group.id, SELF).unwrap();
+        let removed = leave(&mut config, &group.id, PEER).unwrap();
         assert!(!removed);
-        assert!(config.groups.get(&group.id).unwrap().members.contains(PEER));
+        assert!(config.groups.get(&group.id).unwrap().members.contains(SELF));
+        assert!(!config.groups.get(&group.id).unwrap().members.contains(PEER));
+    }
+
+    #[test]
+    fn creator_leaving_removes_group() {
+        let mut config = fresh_config();
+        let group = create(&mut config, "Duo", SELF).unwrap();
+        add_member(&mut config, &group.id, PEER).unwrap();
+        assert!(leave(&mut config, &group.id, SELF).unwrap());
+        assert!(!config.groups.contains_key(&group.id));
     }
 
     #[test]
@@ -319,14 +448,23 @@ mod tests {
         let mut config = fresh_config();
         let group = create(&mut config, "Cap", SELF).unwrap();
         assert!(add_member(&mut config, &group.id, PEER).is_ok());
-        assert!(add_member(&mut config, &group.id, PEER).is_err(), "duplicate member");
+        assert!(
+            add_member(&mut config, &group.id, PEER).is_err(),
+            "duplicate member"
+        );
         // Fill up to the cap.
         for i in 0..(MAX_MEMBERS - 2) {
             let id = format!("NL-FILL-{:04}", i);
             add_member(&mut config, &group.id, &id).unwrap();
         }
-        assert_eq!(config.groups.get(&group.id).unwrap().members.len(), MAX_MEMBERS);
-        assert!(add_member(&mut config, &group.id, "NL-OVER-9999").is_err(), "cap enforced");
+        assert_eq!(
+            config.groups.get(&group.id).unwrap().members.len(),
+            MAX_MEMBERS
+        );
+        assert!(
+            add_member(&mut config, &group.id, "NL-OVER-9999").is_err(),
+            "cap enforced"
+        );
         assert!(
             add_member(&mut config, "NL-GRP-AAAA1234567890AB", PEER).is_err(),
             "unknown group"

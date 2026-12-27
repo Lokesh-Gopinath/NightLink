@@ -107,11 +107,7 @@ pub fn sign_message(signing_key: &SigningKey, message: &[u8]) -> Signature {
 }
 
 /// Verify an Ed25519 signature against a public key.
-pub fn verify_signature(
-    public_key: &VerifyingKey,
-    message: &[u8],
-    signature: &Signature,
-) -> bool {
+pub fn verify_signature(public_key: &VerifyingKey, message: &[u8], signature: &Signature) -> bool {
     public_key.verify(message, signature).is_ok()
 }
 
@@ -140,7 +136,10 @@ pub fn derive_session_key(
 
 /// Encrypt a message with ChaCha20-Poly1305 using a fresh random nonce.
 /// Returns `<12-byte nonce><ciphertext>`.
-pub fn encrypt_message(cipher: &ChaCha20Poly1305, message: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
+pub fn encrypt_message(
+    cipher: &ChaCha20Poly1305,
+    message: &[u8],
+) -> Result<Vec<u8>, anyhow::Error> {
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = GenericArray::from_slice(&nonce_bytes);
@@ -199,7 +198,10 @@ mod tests {
         let bob_cipher = derive_session_key(b_eph, &a_eph_pub, &b_static, &a_static_pub);
 
         let blob = encrypt_message(&alice_cipher, b"hello over tor!").unwrap();
-        assert_eq!(decrypt_message(&bob_cipher, &blob).unwrap(), b"hello over tor!");
+        assert_eq!(
+            decrypt_message(&bob_cipher, &blob).unwrap(),
+            b"hello over tor!"
+        );
 
         let blob2 = encrypt_message(&bob_cipher, b"replying").unwrap();
         assert_eq!(decrypt_message(&alice_cipher, &blob2).unwrap(), b"replying");

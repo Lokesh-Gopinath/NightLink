@@ -4,9 +4,11 @@
 //! connections arrive via the hidden service on the local listener, outbound
 //! ones are opened with `tor::connect_via_tor`.
 //!
-//! Wire protocol — every message is a length-prefixed frame
+//! Wire protocol â€” every message is a length-prefixed frame
 //! (`u32` big-endian length + payload). Payloads:
 //! ```text
+//!   IDENTITY?                       -> signed IDENTITY response
+//!   IDENTITY <nl-id> <key> <name> <signature>
 //!   CONNECT <nl-id> <alias> <ed25519-pub-hex> <static-x25519-hex> <eph-x25519-hex> <eph-sig-hex>
 //!   ACCEPT <nl-id> <ed25519-pub-hex> <static-x25519-hex> <eph-x25519-hex> <eph-sig-hex>
 //!   REJECT <nl-id>
@@ -24,11 +26,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
-use ed25519_dalek::{Signature, VerifyingKey};
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -36,19 +38,25 @@ use crate::crypto;
 use crate::group;
 use crate::tor;
 use crate::transfer::{
-    sanitize_filename,
-    ActiveTransfer, CHUNK_SIZE, FileFrame, MAX_FILE_SIZE, OFFER_TIMEOUT, PendingFileOffer,
-    TransferId,
+    sanitize_filename, ActiveTransfer, FileFrame, PendingFileOffer, TransferId, CHUNK_SIZE,
+    MAX_FILE_SIZE, OFFER_TIMEOUT,
 };
 use crate::types::{
-    AppState, ActiveContext, ChatSession, Config, Contact, IdentityKeys, MAX_SESSIONS,
-    PendingConnection,
+    ActiveContext, AppState, ChatSession, Config, Contact, IdentityKeys, PendingConnection,
+    MAX_SESSIONS,
 };
 
 /// Local address the Tor hidden service forwards to.
 pub const LISTEN_ADDR: &str = "127.0.0.1:4444";
 /// Maximum accepted frame size (guards against malicious length prefixes).
 const MAX_FRAME: usize = 1024 * 1024;
+const IDENTITY_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct IdentityProfile {
+    pub nl_id: String,
+    pub display_name: String,
+    pub signing_key: SigningKey,
+}
 /// How long to wait for an ACCEPT/REJECT reply before giving up.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -94,6 +102,8 @@ struct ConnectInfo {
     static_public: PublicKey,
     ephemeral_public: PublicKey,
     ephemeral_signature: Vec<u8>,
+    group_invite: Option<group::GroupSnapshot>,
+    mesh_group_id: Option<String>,
 }
 
 /// Parse `CONNECT <nl-id> <alias...> <ed25519-hex> <static-hex> <eph-hex> <sig-hex>`.
@@ -104,9 +114,24 @@ fn parse_connect(payload: &str) -> Option<ConnectInfo> {
         return None;
     }
     let nl_id = parts[1];
-    let alias = parts[2..parts.len() - 4].join(" ");
+    let metadata_at = parts[2..parts.len() - 4]
+        .iter()
+        .position(|part| part.starts_with("G_INVITE=") || part.starts_with("G_MESH="))
+        .map(|index| index + 2);
+    let alias_end = metadata_at.unwrap_or(parts.len() - 4);
+    let alias = parts[2..alias_end].join(" ");
     if nl_id.is_empty() || alias.is_empty() {
         return None;
+    }
+    let mut group_invite = None;
+    let mut mesh_group_id = None;
+    if let Some(index) = metadata_at {
+        if let Some(encoded) = parts[index].strip_prefix("G_INVITE=") {
+            group_invite = Some(group::decode_snapshot(encoded).ok()?);
+        } else if let Some(group_id) = parts[index].strip_prefix("G_MESH=") {
+            group::validate_group_id(group_id).ok()?;
+            mesh_group_id = Some(group_id.to_string());
+        }
     }
 
     let ed25519_bytes = hex::decode(parts[parts.len() - 4]).ok()?;
@@ -130,7 +155,105 @@ fn parse_connect(payload: &str) -> Option<ConnectInfo> {
         static_public,
         ephemeral_public,
         ephemeral_signature,
+        group_invite,
+        mesh_group_id,
     })
+}
+
+fn identity_signature_payload(nl_id: &str, display_name: &str) -> Vec<u8> {
+    format!("NIGHTLINK-IDENTITY-V1\n{}\n{}", nl_id, display_name).into_bytes()
+}
+
+fn create_identity_response(nl_id: &str, display_name: &str, signing_key: &SigningKey) -> String {
+    let public_key = signing_key.verifying_key().to_bytes();
+    let signature = crypto::sign_message(
+        signing_key,
+        &identity_signature_payload(nl_id, display_name),
+    );
+    format!(
+        "IDENTITY {} {} {} {}",
+        nl_id,
+        hex::encode(public_key),
+        hex::encode(display_name.as_bytes()),
+        hex::encode(signature.to_bytes())
+    )
+}
+
+fn normalize_onion_address(address: &str) -> Result<String> {
+    let address = address.trim();
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| anyhow!("Invalid port in Tor address"))?;
+            if port == 0 {
+                return Err(anyhow!("Tor address port must be between 1 and 65535"));
+            }
+            (host, port)
+        }
+        None => (address, 4444),
+    };
+    if !host.to_ascii_lowercase().ends_with(".onion") {
+        return Err(anyhow!("Enter a .onion address"));
+    }
+    Ok(format!("{}:{}", host, port))
+}
+
+fn parse_identity_response(payload: &str, tor_address: &str) -> Result<Contact> {
+    let parts: Vec<&str> = payload.split_whitespace().collect();
+    if parts.len() != 5 || parts[0] != "IDENTITY" {
+        return Err(anyhow!(
+            "The peer does not provide signed identity details. Use contact-add with the NL-ID and alias."
+        ));
+    }
+    let nl_id = parts[1].to_string();
+    let public_key = hex::decode(parts[2])?;
+    if public_key.len() != 32 || crate::types::format_nl_id(&public_key) != nl_id {
+        return Err(anyhow!("The peer's public key does not match its NL-ID"));
+    }
+    let alias = String::from_utf8(hex::decode(parts[3])?)?;
+    if alias.is_empty()
+        || alias.len() > 32
+        || !alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_')
+    {
+        return Err(anyhow!("The peer advertised an invalid display name"));
+    }
+    let verifying_key = VerifyingKey::from_bytes(
+        public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("Invalid Ed25519 public key"))?,
+    )
+    .map_err(|error| anyhow!("Invalid Ed25519 public key: {}", error))?;
+    let signature = Signature::from_slice(&hex::decode(parts[4])?)
+        .map_err(|error| anyhow!("Invalid identity signature: {}", error))?;
+    if !crypto::verify_signature(
+        &verifying_key,
+        &identity_signature_payload(&nl_id, &alias),
+        &signature,
+    ) {
+        return Err(anyhow!("The peer's identity signature is invalid"));
+    }
+    Ok(Contact {
+        nl_id,
+        alias,
+        tor_address: tor_address.to_string(),
+        public_key,
+    })
+}
+
+/// Retrieve the peer's signed display name and identity through Tor.
+pub async fn discover_contact(tor_address: &str) -> Result<Contact> {
+    let tor_address = normalize_onion_address(tor_address)?;
+    let mut stream = tor::connect_via_tor(&tor_address).await?;
+    write_frame(&mut stream, b"IDENTITY?").await?;
+    let payload = tokio::time::timeout(IDENTITY_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow!("Timed out waiting for the peer's signed identity"))??;
+    let response = String::from_utf8(payload).context("identity response was not UTF-8")?;
+    parse_identity_response(&response, &tor_address)
 }
 
 /// Parse `ACCEPT <nl-id> <ed25519-hex> <static-hex> <eph-hex> <sig-hex>`.
@@ -190,14 +313,11 @@ fn verify_peer_identity(
         ));
     }
     // 3. Signature over the ephemeral X25519 public key.
-    let verifying_key = VerifyingKey::from_bytes(
-        claimed_ed25519
-            .try_into()
-            .expect("checked length above"),
-    )
-    .map_err(|e| anyhow!("invalid Ed25519 public key: {}", e))?;
-    let signature = Signature::from_slice(signature_bytes)
-        .map_err(|e| anyhow!("invalid signature: {}", e))?;
+    let verifying_key =
+        VerifyingKey::from_bytes(claimed_ed25519.try_into().expect("checked length above"))
+            .map_err(|e| anyhow!("invalid Ed25519 public key: {}", e))?;
+    let signature =
+        Signature::from_slice(signature_bytes).map_err(|e| anyhow!("invalid signature: {}", e))?;
     if !crypto::verify_signature(&verifying_key, &ephemeral_public.to_bytes(), &signature) {
         return Err(anyhow!("Ed25519 signature verification failed"));
     }
@@ -223,7 +343,7 @@ fn frame_text(data: &[u8]) -> String {
 ///
 /// If the shell is currently showing a prompt, the interrupted line is
 /// cleared, the message is printed on its own line, and the prompt is redrawn
-/// immediately below it — so the user sees the message and can keep typing
+/// immediately below it â€” so the user sees the message and can keep typing
 /// with no blank lines and no extra Enter press. If no prompt is on screen
 /// (e.g. during startup), the message is printed plainly.
 pub(crate) fn bg_print(msg: &str) {
@@ -264,7 +384,10 @@ pub(crate) fn bg_notice(msg: &str) {
 
 /// Bind the listener on the hidden-service port and accept CONNECT requests.
 /// Runs forever; returns only on a fatal bind error.
-pub async fn start_listener(state: Arc<Mutex<AppState>>) -> Result<()> {
+pub async fn start_listener(
+    state: Arc<Mutex<AppState>>,
+    identity_profile: Arc<RwLock<IdentityProfile>>,
+) -> Result<()> {
     let listener = TcpListener::bind(LISTEN_ADDR)
         .await
         .with_context(|| format!("could not bind {}", LISTEN_ADDR))?;
@@ -278,8 +401,9 @@ pub async fn start_listener(state: Arc<Mutex<AppState>>) -> Result<()> {
             }
         };
         let state = state.clone();
+        let identity_profile = identity_profile.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_incoming_connection(stream, state).await {
+            if let Err(e) = handle_incoming_connection(stream, state, identity_profile).await {
                 eprintln!("[nite] Connection error: {}", e);
             }
         });
@@ -290,9 +414,17 @@ pub async fn start_listener(state: Arc<Mutex<AppState>>) -> Result<()> {
 async fn handle_incoming_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<AppState>>,
+    identity_profile: Arc<RwLock<IdentityProfile>>,
 ) -> Result<()> {
     let payload = read_frame(&mut stream).await?;
     let text = frame_text(&payload);
+    if text == "IDENTITY?" {
+        let profile = identity_profile.read().await;
+        let response =
+            create_identity_response(&profile.nl_id, &profile.display_name, &profile.signing_key);
+        write_frame(&mut stream, response.as_bytes()).await?;
+        return Ok(());
+    }
     let info = parse_connect(&text).ok_or_else(|| anyhow!("expected CONNECT, got {:?}", text))?;
 
     {
@@ -323,13 +455,22 @@ async fn handle_incoming_connection(
             peer_static_public: Some(info.static_public),
             peer_ed25519_public: Some(info.ed25519_public.to_vec()),
             peer_eph_signature: Some(info.ephemeral_signature),
+            group_invite: info.group_invite.clone(),
+            mesh_group_id: info.mesh_group_id.clone(),
         });
     }
 
-    bg_print(&format!(
-        "[nite] {} wants to connect. Type 'accept {}' or 'reject {}'",
-        info.alias, info.alias, info.alias
-    ));
+    if let Some(invite) = info.group_invite {
+        bg_print(&format!(
+            "[nite] {} invites you to join group {} ({}). Type 'accept {}' to join or 'reject {}' to ignore.",
+            info.alias, invite.name, invite.id, info.alias, info.alias
+        ));
+    } else if info.mesh_group_id.is_none() {
+        bg_print(&format!(
+            "[nite] {} wants to connect. Type 'accept {}' or 'reject {}'",
+            info.alias, info.alias, info.alias
+        ));
+    }
     Ok(())
 }
 
@@ -344,14 +485,71 @@ pub async fn send_connection_request(
     contact: &Contact,
     identity: &IdentityKeys,
 ) -> Result<()> {
+    send_connection_request_inner(state, config, contact, identity, None, false).await
+}
+
+pub async fn send_mesh_connection_request(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    contact: &Contact,
+    identity: &IdentityKeys,
+    group_id: &str,
+) -> Result<()> {
+    group::validate_group_id(group_id)?;
+    send_connection_request_inner(
+        state,
+        config,
+        contact,
+        identity,
+        Some(group_id.to_string()),
+        false,
+    )
+    .await
+}
+
+pub async fn send_group_chat_request(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    contact: &Contact,
+    identity: &IdentityKeys,
+    group_id: &str,
+) -> Result<()> {
+    group::validate_group_id(group_id)?;
+    if let Some(session) = state.lock().await.sessions.get(&contact.nl_id) {
+        return send_on_session(session, &format!("GROUP_CHAT_REQUEST {}", group_id)).await;
+    }
+    send_connection_request_inner(
+        state,
+        config,
+        contact,
+        identity,
+        Some(group_id.to_string()),
+        true,
+    )
+    .await
+}
+
+async fn send_connection_request_inner(
+    state: Arc<Mutex<AppState>>,
+    config: &Config,
+    contact: &Contact,
+    identity: &IdentityKeys,
+    mesh_group_id: Option<String>,
+    request_group_chat: bool,
+) -> Result<()> {
     let (ephemeral_secret, ephemeral_public) = crypto::generate_ephemeral();
     let signature = crypto::sign_message(&identity.signing_key, &ephemeral_public.to_bytes());
 
     let mut stream = tor::connect_via_tor(&contact.tor_address).await?;
+    let mesh_token = mesh_group_id
+        .as_ref()
+        .map(|id| format!(" G_MESH={}", id))
+        .unwrap_or_default();
     let request = format!(
-        "CONNECT {} {} {} {} {} {}",
+        "CONNECT {} {}{} {} {} {} {}",
         config.nl_id,
         config.display_name,
+        mesh_token,
         hex::encode(identity.verifying_key.to_bytes()),
         hex::encode(identity.static_public.to_bytes()),
         hex::encode(ephemeral_public.to_bytes()),
@@ -383,6 +581,8 @@ pub async fn send_connection_request(
             peer_static_public: None,
             peer_ed25519_public: None,
             peer_eph_signature: None,
+            group_invite: None,
+            mesh_group_id: mesh_group_id.clone(),
         });
     }
 
@@ -405,8 +605,160 @@ pub async fn send_connection_request(
         ephemeral_secret,
         static_owned,
         groups,
+        mesh_group_id,
+        request_group_chat,
     ));
     Ok(())
+}
+
+pub async fn invite_group_member(
+    state: Arc<Mutex<AppState>>,
+    config: &mut Config,
+    contact: &Contact,
+    identity: &IdentityKeys,
+    group_id: &str,
+) -> Result<bool> {
+    group::validate_group_id(group_id)?;
+    let group = config
+        .groups
+        .get(group_id)
+        .ok_or_else(|| anyhow!("Group {} not found", group_id))?;
+    if group.creator != config.nl_id {
+        return Err(anyhow!("Only the group creator can invite contacts"));
+    }
+    if group.members.contains(&contact.nl_id) {
+        return Err(anyhow!(
+            "{} is already a member of this group",
+            contact.alias
+        ));
+    }
+    let self_contact = Contact {
+        nl_id: config.nl_id.clone(),
+        alias: config.display_name.clone(),
+        tor_address: config
+            .tor_address
+            .clone()
+            .ok_or_else(|| anyhow!("Your Tor address is not ready yet"))?,
+        public_key: identity.verifying_key.to_bytes().to_vec(),
+    };
+    let invite = group::snapshot(config, group_id, self_contact)?;
+    let encoded = group::encode_snapshot(&invite)?;
+    if let Some(session) = state.lock().await.sessions.get(&contact.nl_id) {
+        send_on_session(session, &format!("GROUP_INVITE {}", encoded)).await?;
+        return Ok(false);
+    }
+
+    let (ephemeral_secret, ephemeral_public) = crypto::generate_ephemeral();
+    let signature = crypto::sign_message(&identity.signing_key, &ephemeral_public.to_bytes());
+    let mut stream = tor::connect_via_tor(&contact.tor_address).await?;
+    let request = format!(
+        "CONNECT {} {} G_INVITE={} {} {} {} {}",
+        config.nl_id,
+        config.display_name,
+        encoded,
+        hex::encode(identity.verifying_key.to_bytes()),
+        hex::encode(identity.static_public.to_bytes()),
+        hex::encode(ephemeral_public.to_bytes()),
+        hex::encode(signature.to_bytes()),
+    );
+    write_frame(&mut stream, request.as_bytes()).await?;
+
+    let payload = tokio::time::timeout(RESPONSE_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow!("Group invitation to {} timed out", contact.alias))??;
+    let text = frame_text(&payload);
+    let Some((their_nl_id, their_ed25519, their_static, their_ephemeral, their_sig)) =
+        parse_accept(&text)
+    else {
+        if text.starts_with("REJECT") {
+            return Err(anyhow!("{} declined the group invitation", contact.alias));
+        }
+        return Err(anyhow!("Unexpected response from {}", contact.alias));
+    };
+    if !their_nl_id.eq_ignore_ascii_case(&contact.nl_id) {
+        return Err(anyhow!(
+            "Security: {} replied with an unexpected NL-ID",
+            contact.alias
+        ));
+    }
+    verify_peer_identity(
+        &contact.nl_id,
+        &their_ed25519,
+        &contact.public_key,
+        &their_ephemeral,
+        &their_sig,
+    )?;
+
+    let cipher = crypto::derive_session_key(
+        ephemeral_secret,
+        &their_ephemeral,
+        &identity.static_secret,
+        &their_static,
+    );
+    let groups = config
+        .groups
+        .iter()
+        .map(|(id, group)| (id.clone(), group.display_name().to_string()))
+        .collect();
+    let (started, _) = begin_session(
+        state.clone(),
+        config.clone(),
+        stream,
+        contact.nl_id.clone(),
+        contact.alias.clone(),
+        cipher,
+        their_static,
+        groups,
+        Some(group_id.to_string()),
+        false,
+    )
+    .await;
+    if !started {
+        return Err(anyhow!("Could not open a session with {}", contact.alias));
+    }
+
+    group::add_member(config, group_id, &contact.nl_id)?;
+    crate::config::save(config)?;
+    let self_contact = Contact {
+        nl_id: config.nl_id.clone(),
+        alias: config.display_name.clone(),
+        tor_address: config
+            .tor_address
+            .clone()
+            .ok_or_else(|| anyhow!("Your Tor address is not ready yet"))?,
+        public_key: identity.verifying_key.to_bytes().to_vec(),
+    };
+    let updated = group::snapshot(config, group_id, self_contact)?;
+    let sync = format!("GROUP_SYNC {}", group::encode_snapshot(&updated)?);
+    let mut failed = Vec::new();
+    let guard = state.lock().await;
+    for member in &updated.members {
+        if member == &config.nl_id {
+            continue;
+        }
+        match guard.sessions.get(member) {
+            Some(session) => {
+                if send_on_session(session, &sync).await.is_err() {
+                    failed.push(member.clone());
+                }
+            }
+            None => {}
+        }
+    }
+    drop(guard);
+    if failed.is_empty() {
+        Ok(true)
+    } else {
+        let mut guard = state.lock().await;
+        for member in &failed {
+            guard.sessions.remove(member);
+        }
+        eprintln!(
+            "[nite] Invitation was accepted, but roster sync failed with: {}",
+            failed.join(", ")
+        );
+        Ok(true)
+    }
 }
 
 /// Wait for ACCEPT/REJECT on an outgoing request, verify the peer's identity
@@ -420,6 +772,8 @@ async fn watch_ping_response(
     ephemeral_secret: x25519_dalek::EphemeralSecret,
     static_secret: StaticSecret,
     groups: HashMap<String, String>,
+    mesh_group_id: Option<String>,
+    request_group_chat: bool,
 ) {
     // The pending entry stays visible in `pending` while we wait; the stream
     // itself is taken out so reads do not block the state lock.
@@ -440,11 +794,17 @@ async fn watch_ping_response(
 
     match reply {
         Err(_) => {
-            bg_print(&format!("[nite] No response from {} (timeout).", peer_alias));
+            bg_print(&format!(
+                "[nite] No response from {} (timeout).",
+                peer_alias
+            ));
             remove_pending(state.clone(), &peer_nl_id).await;
         }
         Ok(Err(e)) => {
-            bg_print(&format!("[nite] Connection to {} failed: {}", peer_alias, e));
+            bg_print(&format!(
+                "[nite] Connection to {} failed: {}",
+                peer_alias, e
+            ));
             remove_pending(state, &peer_nl_id).await;
         }
         Ok(Ok(payload)) => {
@@ -489,9 +849,43 @@ async fn watch_ping_response(
                     cipher,
                     their_static,
                     groups,
+                    mesh_group_id.clone(),
+                    false,
                 )
                 .await;
                 if started {
+                    if request_group_chat {
+                        if let Some(group_id) = mesh_group_id.as_deref() {
+                            let is_active_group = matches!(
+                                &state.lock().await.active,
+                                ActiveContext::Group(active_id) if active_id == group_id
+                            );
+                            if is_active_group {
+                                let result = {
+                                    let guard = state.lock().await;
+                                    match guard.sessions.get(&peer_nl_id) {
+                                        Some(session) => {
+                                            send_on_session(
+                                                session,
+                                                &format!("GROUP_CHAT_REQUEST {}", group_id),
+                                            )
+                                            .await
+                                        }
+                                        None => Err(anyhow!(
+                                            "session with {} closed before group request",
+                                            peer_alias
+                                        )),
+                                    }
+                                };
+                                if let Err(error) = result {
+                                    bg_print(&format!(
+                                        "[nite] Could not request group chat with {}: {}",
+                                        peer_alias, error
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if switched {
                         // Point LAST_PROMPT at the chat prompt so the acceptance notice
                         // (and the shell's transition poll) redraw the *chat* prompt,
@@ -504,6 +898,11 @@ async fn watch_ping_response(
                             "[nite] {} accepted your connection. Now chatting (encrypted) with {}. Use /exit or /back to leave.",
                             peer_alias, peer_alias
                         ));
+                    } else if let Some(group_id) = mesh_group_id.as_deref() {
+                        bg_print(&format!(
+                            "[nite] Encrypted group mesh session with {} is open for {}.",
+                            peer_alias, group_id
+                        ));
                     } else {
                         bg_print(&format!(
                             "[nite] {} connected. Session is open; your messages still go to your current target ('ping {}' to switch).",
@@ -513,10 +912,16 @@ async fn watch_ping_response(
                 }
                 remove_pending(state, &peer_nl_id).await;
             } else if text.starts_with("REJECT") {
-                bg_print(&format!("[nite] {} rejected your connection request.", peer_alias));
+                bg_print(&format!(
+                    "[nite] {} rejected your connection request.",
+                    peer_alias
+                ));
                 remove_pending(state, &peer_nl_id).await;
             } else {
-                bg_print(&format!("[nite] Unexpected reply from {}: {}", peer_alias, text));
+                bg_print(&format!(
+                    "[nite] Unexpected reply from {}: {}",
+                    peer_alias, text
+                ));
                 remove_pending(state, &peer_nl_id).await;
             }
         }
@@ -534,15 +939,15 @@ async fn remove_pending(state: Arc<Mutex<AppState>>, nl_id: &str) {
 /// contact, exchange X25519 keys, and open an encrypted session.
 pub async fn accept_pending(
     state: Arc<Mutex<AppState>>,
-    config: &Config,
+    config: &mut Config,
     target: &str,
     identity: &IdentityKeys,
-) -> Result<()> {
-    let pending = {
+) -> Result<Option<String>> {
+    let mut pending = {
         let mut guard = state.lock().await;
         if guard.sessions.len() >= MAX_SESSIONS {
             return Err(anyhow!(
-                "Session limit reached ({}) — cannot accept more connections.",
+                "Session limit reached ({}) â€” cannot accept more connections.",
                 MAX_SESSIONS
             ));
         }
@@ -557,8 +962,47 @@ pub async fn accept_pending(
         }
     };
 
+    let group_invite = pending.group_invite.clone();
+    let mesh_group_id = pending.mesh_group_id.clone();
+    let mut accepted_config = config.clone();
+    if let Some(invite) = &group_invite {
+        if invite.creator != pending.peer_nl_id || !invite.members.contains(&pending.peer_nl_id) {
+            if let Some(stream) = pending.stream.as_mut() {
+                let _ =
+                    write_frame(stream, format!("REJECT {}", pending.peer_nl_id).as_bytes()).await;
+            }
+            return Err(anyhow!("Group invitation does not include its sender"));
+        }
+        let self_id = config.nl_id.clone();
+        if let Err(e) = group::apply_snapshot(&mut accepted_config, invite, &self_id) {
+            if let Some(stream) = pending.stream.as_mut() {
+                let _ =
+                    write_frame(stream, format!("REJECT {}", pending.peer_nl_id).as_bytes()).await;
+            }
+            return Err(e);
+        }
+    }
+    if let Some(group_id) = &mesh_group_id {
+        let authorized = accepted_config
+            .groups
+            .get(group_id)
+            .map(|group| group.members.contains(&pending.peer_nl_id))
+            .unwrap_or(false);
+        if !authorized {
+            if let Some(stream) = pending.stream.as_mut() {
+                let _ =
+                    write_frame(stream, format!("REJECT {}", pending.peer_nl_id).as_bytes()).await;
+            }
+            return Err(anyhow!(
+                "Unrecognized group member {} for {}",
+                pending.peer_alias,
+                group_id
+            ));
+        }
+    }
+
     // Security: only accept peers whose NL-ID is a contact of ours.
-    let Some(contact) = config
+    let Some(contact) = accepted_config
         .contacts
         .values()
         .find(|c| c.nl_id.eq_ignore_ascii_case(&pending.peer_nl_id))
@@ -572,6 +1016,7 @@ pub async fn accept_pending(
             pending.peer_nl_id
         ));
     };
+    let verified_alias = contact.alias.clone();
 
     // Security: verify the claimed Ed25519 key + signature before accepting.
     let verification = {
@@ -598,7 +1043,11 @@ pub async fn accept_pending(
         let mut stream = pending.stream.expect("incoming pending owns its stream");
         let reject = format!("REJECT {}", pending.peer_nl_id);
         let _ = write_frame(&mut stream, reject.as_bytes()).await;
-        return Err(anyhow!("Rejected incoming connection from {}: {}", pending.peer_alias, e));
+        return Err(anyhow!(
+            "Rejected incoming connection from {}: {}",
+            pending.peer_alias,
+            e
+        ));
     }
 
     let mut stream = pending.stream.expect("incoming pending owns its stream");
@@ -632,28 +1081,58 @@ pub async fn accept_pending(
         .context("failed to send ACCEPT (peer may have disconnected)")?;
 
     let peer_nl_id = pending.peer_nl_id.clone();
-    let peer_alias = pending.peer_alias.clone();
-    let groups: HashMap<String, String> = config
+    let peer_alias = verified_alias;
+    let groups: HashMap<String, String> = accepted_config
         .groups
         .iter()
         .map(|(id, g)| (id.clone(), g.display_name().to_string()))
         .collect();
     let (installed, switched) = begin_session(
         state.clone(),
-        config.clone(),
+        accepted_config.clone(),
         stream,
         peer_nl_id,
         peer_alias.clone(),
         cipher,
         their_static,
         groups,
+        group_invite
+            .as_ref()
+            .map(|invite| invite.id.clone())
+            .or(mesh_group_id.clone()),
+        group_invite.is_some(),
     )
     .await;
     if installed {
+        if group_invite.is_some() {
+            *config = accepted_config;
+            crate::config::save(config)?;
+        }
+        let accepted_group_id = group_invite
+            .as_ref()
+            .map(|invite| invite.id.clone())
+            .or_else(|| mesh_group_id.clone());
         if switched {
+            if let Some(group_id) = accepted_group_id {
+                println!(
+                    "[nite] Joined group {}. Encrypted mesh session with {} is open.",
+                    group_id, peer_alias
+                );
+            } else {
+                println!(
+                    "[nite] Accepted (verified) connection from {}. Now chatting (encrypted) with {}. Type your messages below. Use /exit or /back to leave.",
+                    peer_alias, peer_alias
+                );
+            }
+        } else if let Some(group_id) = mesh_group_id.as_deref() {
             println!(
-                "[nite] Accepted (verified) connection from {}. Now chatting (encrypted) with {}. Type your messages below. Use /exit or /back to leave.",
-                peer_alias, peer_alias
+                "[nite] Encrypted group mesh session with {} is open. Enter 'group chat {}' to participate.",
+                peer_alias, group_id
+            );
+        } else if let Some(invite) = group_invite.as_ref() {
+            println!(
+                "[nite] Joined group {}. Session with {} is open; your current target is unchanged.",
+                invite.id, peer_alias
             );
         } else {
             println!(
@@ -662,7 +1141,7 @@ pub async fn accept_pending(
             );
         }
     }
-    Ok(())
+    Ok(group_invite.map(|invite| invite.id).or(mesh_group_id))
 }
 
 /// Send REJECT on a queued incoming request.
@@ -688,9 +1167,17 @@ pub async fn reject_pending(state: Arc<Mutex<AppState>>, target: &str) -> Result
 
 // ============================ chat session ============================
 
+fn should_switch_session_context(
+    active: &ActiveContext,
+    group_context: Option<&str>,
+    activate_group_if_idle: bool,
+) -> bool {
+    matches!(active, ActiveContext::None) && (group_context.is_none() || activate_group_if_idle)
+}
+
 /// Turn a live stream into an encrypted session: split it, store the write
 /// half and cipher in the session map, and spawn a background reader for
-/// incoming frames. Returns `(installed, switched_context)` —
+/// incoming frames. Returns `(installed, switched_context)` â€”
 /// `switched_context` is true when the new session became the active message
 /// target (i.e. there was no active context before).
 async fn begin_session(
@@ -702,7 +1189,42 @@ async fn begin_session(
     cipher: chacha20poly1305::ChaCha20Poly1305,
     peer_static_public: PublicKey,
     groups: HashMap<String, String>,
+    group_context: Option<String>,
+    activate_group_if_idle: bool,
 ) -> (bool, bool) {
+    let session_group_context = group_context.clone();
+    let self_contact = Contact {
+        nl_id: config.nl_id.clone(),
+        alias: config.display_name.clone(),
+        tor_address: config.tor_address.clone().unwrap_or_default(),
+        public_key: config.public_key.clone(),
+    };
+    let roster_syncs = config
+        .groups
+        .values()
+        .filter(|group| group.creator == config.nl_id && group.members.contains(&peer_nl_id))
+        .filter_map(
+            |group| match group::snapshot(&config, &group.id, self_contact.clone()) {
+                Ok(snapshot) => match group::encode_snapshot(&snapshot) {
+                    Ok(encoded) => Some((group.id.clone(), encoded)),
+                    Err(error) => {
+                        eprintln!(
+                            "[nite] Could not encode roster for group {}: {}",
+                            group.id, error
+                        );
+                        None
+                    }
+                },
+                Err(error) => {
+                    eprintln!(
+                        "[nite] Could not prepare roster for group {}: {}",
+                        group.id, error
+                    );
+                    None
+                }
+            },
+        )
+        .collect::<Vec<_>>();
     let (read_half, write_half) = stream.into_split();
     let session = ChatSession {
         peer_nl_id: peer_nl_id.clone(),
@@ -721,20 +1243,66 @@ async fn begin_session(
             ));
             return (false, false); // halves dropped => connection closed
         }
-        switched = matches!(guard.active, ActiveContext::None);
+        switched = should_switch_session_context(
+            &guard.active,
+            group_context.as_deref(),
+            activate_group_if_idle,
+        );
         if switched {
-            guard.active = ActiveContext::Peer(peer_nl_id.clone());
+            guard.active = match group_context.as_ref() {
+                Some(group_id) => ActiveContext::Group(group_id.clone()),
+                None => ActiveContext::Peer(peer_nl_id.clone()),
+            };
         }
         guard.sessions.insert(peer_nl_id.clone(), session);
     }
-    spawn_message_reader(state, config, read_half, peer_nl_id, peer_alias, cipher, groups);
+    spawn_message_reader(
+        state.clone(),
+        config.clone(),
+        read_half,
+        peer_nl_id.clone(),
+        peer_alias.clone(),
+        cipher,
+        groups,
+    );
+    for (group_id, encoded) in roster_syncs {
+        let guard = state.lock().await;
+        if let Some(session) = guard.sessions.get(&peer_nl_id) {
+            if let Err(error) = send_on_session(session, &format!("GROUP_SYNC {}", encoded)).await {
+                eprintln!(
+                    "[nite] Could not synchronize group {} with {}: {}",
+                    group_id, peer_nl_id, error
+                );
+            }
+        }
+    }
+    if let Some(group_id) = session_group_context {
+        let guard = state.lock().await;
+        if guard.active == ActiveContext::Group(group_id.clone())
+            && config
+                .groups
+                .get(&group_id)
+                .is_some_and(|group| group.members.contains(&peer_nl_id))
+        {
+            if let Some(session) = guard.sessions.get(&peer_nl_id) {
+                if let Err(error) =
+                    send_on_session(session, &format!("GROUP_CHAT_OPENED {}", group_id)).await
+                {
+                    eprintln!(
+                        "[nite] Could not announce group presence to {}: {}",
+                        peer_alias, error
+                    );
+                }
+            }
+        }
+    }
     (true, switched)
 }
 
 /// Result of a send on the active context.
 pub struct DeliveryReport {
     pub delivered: usize,
-    /// NL-IDs of members with no (or a broken) session.
+    /// NL-IDs of group members who did not receive the message.
     pub failed: Vec<String>,
 }
 
@@ -782,6 +1350,11 @@ pub async fn send_current(
                 .get(&group_id)
                 .ok_or_else(|| anyhow!("Group {} no longer exists", group_id))?;
             let frame = group::frame_message(&group_id, message);
+            let active_members = guard
+                .group_presence
+                .get(&group_id)
+                .cloned()
+                .unwrap_or_default();
             let mut delivered = 0usize;
             let mut failed = Vec::new();
             for member in &group.members {
@@ -789,6 +1362,10 @@ pub async fn send_current(
                     continue; // never send to ourselves
                 }
                 let member_id = member.clone();
+                if !active_members.contains(&member_id) {
+                    failed.push(member_id);
+                    continue;
+                }
                 let result = match guard.sessions.get(&member_id) {
                     Some(session) => send_on_session(session, &frame).await,
                     None => {
@@ -858,10 +1435,14 @@ fn spawn_message_reader(
 ) {
     tokio::spawn(async move {
         let mut peer_left = false;
+        let mut close_error = None;
         loop {
             let payload = match read_frame(&mut read_half).await {
                 Ok(payload) => payload,
-                Err(_) => break,
+                Err(error) => {
+                    close_error = Some(error.to_string());
+                    break;
+                }
             };
             let text = frame_text(&payload);
             if text == "BYE" {
@@ -891,17 +1472,146 @@ fn spawn_message_reader(
                                     peer_alias, e
                                 ));
                             }
+                        } else if let Some(encoded) = message.strip_prefix("GROUP_SYNC ") {
+                            match group::decode_snapshot(encoded) {
+                                Ok(snapshot) => {
+                                    state
+                                        .lock()
+                                        .await
+                                        .pending_group_syncs
+                                        .push((peer_nl_id.clone(), snapshot));
+                                }
+                                Err(e) => bg_print(&format!(
+                                    "[nite] Invalid group roster from {}: {}",
+                                    peer_alias, e
+                                )),
+                            }
+                        } else if let Some(group_id) = message.strip_prefix("GROUP_CHAT_REQUEST ") {
+                            if let Err(error) = group::validate_group_id(group_id) {
+                                bg_print(&format!(
+                                    "[nite] Invalid group chat request from {}: {}",
+                                    peer_alias, error
+                                ));
+                            } else {
+                                state.lock().await.pending_group_notices.push(
+                                    crate::types::PendingGroupNotice {
+                                        peer_nl_id: peer_nl_id.clone(),
+                                        peer_alias: peer_alias.clone(),
+                                        group_id: group_id.to_string(),
+                                        kind: crate::types::GroupNoticeKind::ChatRequested,
+                                    },
+                                );
+                            }
+                        } else if let Some(group_id) = message.strip_prefix("GROUP_CHAT_OPENED ") {
+                            if let Err(error) = group::validate_group_id(group_id) {
+                                bg_print(&format!(
+                                    "[nite] Invalid group chat notice from {}: {}",
+                                    peer_alias, error
+                                ));
+                            } else {
+                                let mut guard = state.lock().await;
+                                guard
+                                    .group_presence
+                                    .entry(group_id.to_string())
+                                    .or_default()
+                                    .insert(peer_nl_id.clone());
+                                guard.pending_group_notices.push(
+                                    crate::types::PendingGroupNotice {
+                                        peer_nl_id: peer_nl_id.clone(),
+                                        peer_alias: peer_alias.clone(),
+                                        group_id: group_id.to_string(),
+                                        kind: crate::types::GroupNoticeKind::ChatOpened,
+                                    },
+                                );
+                            }
+                        } else if let Some(group_id) = message.strip_prefix("GROUP_CHAT_CLOSED ") {
+                            if let Err(error) = group::validate_group_id(group_id) {
+                                bg_print(&format!(
+                                    "[nite] Invalid group chat notice from {}: {}",
+                                    peer_alias, error
+                                ));
+                            } else {
+                                let mut guard = state.lock().await;
+                                if let Some(present) = guard.group_presence.get_mut(group_id) {
+                                    present.remove(&peer_nl_id);
+                                }
+                                guard.pending_group_notices.push(
+                                    crate::types::PendingGroupNotice {
+                                        peer_nl_id: peer_nl_id.clone(),
+                                        peer_alias: peer_alias.clone(),
+                                        group_id: group_id.to_string(),
+                                        kind: crate::types::GroupNoticeKind::ChatClosed,
+                                    },
+                                );
+                            }
+                        } else if let Some(group_id) = message.strip_prefix("GROUP_MEMBER_LEFT ") {
+                            if let Err(error) = group::validate_group_id(group_id) {
+                                bg_print(&format!(
+                                    "[nite] Invalid group leave notice from {}: {}",
+                                    peer_alias, error
+                                ));
+                            } else {
+                                let mut guard = state.lock().await;
+                                if let Some(present) = guard.group_presence.get_mut(group_id) {
+                                    present.remove(&peer_nl_id);
+                                }
+                                guard.pending_group_notices.push(
+                                    crate::types::PendingGroupNotice {
+                                        peer_nl_id: peer_nl_id.clone(),
+                                        peer_alias: peer_alias.clone(),
+                                        group_id: group_id.to_string(),
+                                        kind: crate::types::GroupNoticeKind::MemberLeft,
+                                    },
+                                );
+                            }
+                        } else if let Some(encoded) = message.strip_prefix("GROUP_INVITE ") {
+                            match group::decode_snapshot(encoded) {
+                                Ok(invite) => {
+                                    let mut guard = state.lock().await;
+                                    if !guard.pending_group_invites.iter().any(
+                                        |(sender, pending)| {
+                                            sender == &peer_nl_id && pending.id == invite.id
+                                        },
+                                    ) {
+                                        guard
+                                            .pending_group_invites
+                                            .push((peer_nl_id.clone(), invite.clone()));
+                                    }
+                                    drop(guard);
+                                    bg_print(&format!(
+                                        "[nite] {} invites you to join group {} ({}). Use 'group accept {}' or 'group ignore {}'.",
+                                        peer_alias, invite.name, invite.id, invite.id, invite.id
+                                    ));
+                                }
+                                Err(e) => bg_print(&format!(
+                                    "[nite] Invalid group invitation from {}: {}",
+                                    peer_alias, e
+                                )),
+                            }
+                        } else if let Some(group_id) = message.strip_prefix("GROUP_IGNORE ") {
+                            bg_print(&format!(
+                                "[nite] {} ignored the invitation to group {}.",
+                                peer_alias, group_id
+                            ));
                         } else {
                             // Group messages carry a [GRP:<id>] prefix for display.
                             if let Some((group_id, content)) = group::parse_frame(&message) {
+                                let can_display = {
+                                    let guard = state.lock().await;
+                                    guard.active == ActiveContext::Group(group_id.clone())
+                                        && guard
+                                            .group_presence
+                                            .get(&group_id)
+                                            .is_some_and(|present| present.contains(&peer_nl_id))
+                                };
+                                if !can_display {
+                                    continue;
+                                }
                                 let group_name = groups
                                     .get(&group_id)
                                     .map(|s| s.as_str())
                                     .unwrap_or("Unknown Group");
-                                bg_print(&format!(
-                                    "[{}~{}]: {}",
-                                    group_name, peer_alias, content
-                                ));
+                                bg_print(&format!("[{}~{}]: {}", group_name, peer_alias, content));
                             } else {
                                 bg_print(&format!("[{}]: {}", peer_alias, message));
                             }
@@ -920,6 +1630,9 @@ fn spawn_message_reader(
         // Clean the session up; if it was the active target, return to main.
         let mut guard = state.lock().await;
         guard.sessions.remove(&peer_nl_id);
+        for present in guard.group_presence.values_mut() {
+            present.remove(&peer_nl_id);
+        }
         let was_active = guard.active == ActiveContext::Peer(peer_nl_id.clone());
         if was_active {
             guard.active = ActiveContext::None;
@@ -931,15 +1644,26 @@ fn spawn_message_reader(
                     peer_alias
                 ));
             } else {
+                let reason = close_error
+                    .as_deref()
+                    .map(|error| format!(": {}", error))
+                    .unwrap_or_default();
                 bg_notice(&format!(
-                    "[nite] Connection with {} closed. Returned to main prompt.",
-                    peer_alias
+                    "[nite] Connection with {} closed{}. Returned to main prompt.",
+                    peer_alias, reason
                 ));
             }
         } else if peer_left {
             bg_notice(&format!("[nite] {} left the chat.", peer_alias));
         } else {
-            bg_notice(&format!("[nite] Connection with {} closed.", peer_alias));
+            let reason = close_error
+                .as_deref()
+                .map(|error| format!(": {}", error))
+                .unwrap_or_default();
+            bg_notice(&format!(
+                "[nite] Connection with {} closed{}.",
+                peer_alias, reason
+            ));
         }
     });
 }
@@ -1032,7 +1756,10 @@ async fn handle_incoming_file_offer(
             &peer_alias,
             FileFrame::FileCancel {
                 transfer_id: transfer_id.to_string(),
-                reason: format!("File exceeds the {} MB limit", MAX_FILE_SIZE / (1024 * 1024)),
+                reason: format!(
+                    "File exceeds the {} MB limit",
+                    MAX_FILE_SIZE / (1024 * 1024)
+                ),
             },
         )
         .await;
@@ -1061,7 +1788,6 @@ async fn handle_incoming_file_offer(
         file_name: safe_name,
         size_bytes,
         sha256,
-        offered_at: Instant::now(),
     };
 
     let download_dir = config.download_dir.clone();
@@ -1084,7 +1810,8 @@ async fn handle_incoming_file_offer(
     tokio::spawn(async move {
         tokio::time::sleep(OFFER_TIMEOUT).await;
         let mut guard = state_clone.lock().await;
-        if guard.pending_file_offer.as_ref().map(|o| o.transfer_id) == Some(transfer_id_for_timeout) {
+        if guard.pending_file_offer.as_ref().map(|o| o.transfer_id) == Some(transfer_id_for_timeout)
+        {
             guard.pending_file_offer = None;
             drop(guard);
             bg_print(&format!(
@@ -1163,7 +1890,9 @@ async fn handle_file_chunk(
         }
     };
 
-    let Some(partial_path) = partial_path else { return };
+    let Some(partial_path) = partial_path else {
+        return;
+    };
 
     if let Ok(mut file) = tokio::fs::OpenOptions::new()
         .create(true)
@@ -1197,7 +1926,10 @@ async fn handle_file_chunk(
         drop(guard);
 
         if std::io::stdout().is_terminal() {
-            print!("\r{}", crate::transfer::render_progress(&file_name, bytes, total));
+            print!(
+                "\r{}",
+                crate::transfer::render_progress(&file_name, bytes, total)
+            );
             let _ = std::io::stdout().flush();
         } else {
             bg_print(&crate::transfer::render_progress(&file_name, bytes, total));
@@ -1206,11 +1938,7 @@ async fn handle_file_chunk(
 }
 
 /// Handle an incoming FileComplete: verify SHA-256 and finalize the file.
-async fn handle_file_complete(
-    state: Arc<Mutex<AppState>>,
-    config: &Config,
-    transfer_id_str: &str,
-) {
+async fn handle_file_complete(state: Arc<Mutex<AppState>>, config: &Config, transfer_id_str: &str) {
     let transfer_id = match TransferId::parse_str(transfer_id_str) {
         Ok(id) => id,
         Err(_) => return,
@@ -1231,15 +1959,14 @@ async fn handle_file_complete(
         }
     };
 
-    let Some(partial_path) = partial_path else { return };
+    let Some(partial_path) = partial_path else {
+        return;
+    };
 
     let actual_sha256 = match crate::transfer::sha256_of(&partial_path) {
         Ok(hash) => hash,
         Err(e) => {
-            bg_print(&format!(
-                "[nite] Error verifying {}: {}",
-                file_name, e
-            ));
+            bg_print(&format!("[nite] Error verifying {}: {}", file_name, e));
             let _ = std::fs::remove_file(&partial_path);
             return;
         }
@@ -1263,10 +1990,7 @@ async fn handle_file_complete(
     };
 
     if let Err(e) = std::fs::rename(&partial_path, &final_path) {
-        bg_print(&format!(
-            "[nite] Error finalizing {}: {}",
-            file_name, e
-        ));
+        bg_print(&format!("[nite] Error finalizing {}: {}", file_name, e));
         let _ = std::fs::remove_file(&partial_path);
         return;
     }
@@ -1285,11 +2009,7 @@ async fn handle_file_complete(
 }
 
 /// Handle an incoming FileCancel: clean up the transfer.
-async fn handle_file_cancel(
-    state: Arc<Mutex<AppState>>,
-    transfer_id_str: &str,
-    reason: &str,
-) {
+async fn handle_file_cancel(state: Arc<Mutex<AppState>>, transfer_id_str: &str, reason: &str) {
     let transfer_id = match TransferId::parse_str(transfer_id_str) {
         Ok(id) => id,
         Err(_) => return,
@@ -1318,9 +2038,15 @@ async fn handle_file_cancel(
     guard.active_transfers.remove(&transfer_id);
 
     if is_sender {
-        bg_print(&format!("[nite] File transfer to {} cancelled: {}", peer_alias, reason));
+        bg_print(&format!(
+            "[nite] File transfer to {} cancelled: {}",
+            peer_alias, reason
+        ));
     } else {
-        bg_print(&format!("[nite] File transfer from {} cancelled: {}", peer_alias, reason));
+        bg_print(&format!(
+            "[nite] File transfer from {} cancelled: {}",
+            peer_alias, reason
+        ));
     }
 }
 
@@ -1384,16 +2110,12 @@ pub async fn send_file_offer(
     let final_path = crate::transfer::unique_download_path(&resolved_dir, &safe_name);
 
     let transfer = ActiveTransfer {
-        transfer_id,
-        peer_nl_id: peer_nl_id.clone(),
         peer_alias: peer_alias.clone(),
         file_name: safe_name,
         size_bytes: metadata.len(),
         sha256,
-        chunk_size: CHUNK_SIZE,
         state: crate::transfer::TransferState::Offered,
         is_sender: true,
-        started_at: Instant::now(),
         bytes_transferred: 0,
         next_chunk_index: 0,
         partial_path: None,
@@ -1413,9 +2135,6 @@ pub async fn send_file_offer(
                 if let Some(t) = guard.active_transfers.get(&transfer_id) {
                     if matches!(t.state, crate::transfer::TransferState::Accepted) {
                         break true;
-                    }
-                    if matches!(t.state, crate::transfer::TransferState::Cancelled { .. }) {
-                        break false;
                     }
                 }
             }
@@ -1482,18 +2201,21 @@ pub async fn send_file_offer(
         }
 
         if std::io::stdout().is_terminal() {
-            print!("\r{}", crate::transfer::render_progress(
-                &file_name_for_print,
-                {
-                    let guard = state.lock().await;
-                    guard
-                        .active_transfers
-                        .get(&transfer_id)
-                        .map(|t| t.bytes_transferred)
-                        .unwrap_or(0)
-                },
-                total_size
-            ));
+            print!(
+                "\r{}",
+                crate::transfer::render_progress(
+                    &file_name_for_print,
+                    {
+                        let guard = state.lock().await;
+                        guard
+                            .active_transfers
+                            .get(&transfer_id)
+                            .map(|t| t.bytes_transferred)
+                            .unwrap_or(0)
+                    },
+                    total_size
+                )
+            );
             let _ = std::io::stdout().flush();
         }
     }
@@ -1525,6 +2247,26 @@ mod tests {
         "00".repeat(32)
     }
 
+    #[test]
+    fn mesh_connections_do_not_auto_enter_the_group_view() {
+        let group_id = "NL-GRP-FB6DF34907DD972D";
+        assert!(!should_switch_session_context(
+            &ActiveContext::None,
+            Some(group_id),
+            false
+        ));
+        assert!(should_switch_session_context(
+            &ActiveContext::None,
+            Some(group_id),
+            true
+        ));
+        assert!(!should_switch_session_context(
+            &ActiveContext::Peer("peer".to_string()),
+            Some(group_id),
+            true
+        ));
+    }
+
     #[tokio::test]
     async fn frame_round_trip() {
         let mut wire = Vec::new();
@@ -1537,7 +2279,9 @@ mod tests {
     #[tokio::test]
     async fn frame_handles_binary_payload() {
         let mut wire = Vec::new();
-        write_frame(&mut wire, &[0u8, 1, 2, 254, 255]).await.unwrap();
+        write_frame(&mut wire, &[0u8, 1, 2, 254, 255])
+            .await
+            .unwrap();
         let mut slice = wire.as_slice();
         let frame = read_frame(&mut slice).await.unwrap();
         assert_eq!(frame, vec![0u8, 1, 2, 254, 255]);
@@ -1555,10 +2299,40 @@ mod tests {
     #[tokio::test]
     async fn frame_detects_truncated_payload() {
         let mut wire = Vec::new();
-        write_frame(&mut wire, b"this payload is longer").await.unwrap();
+        write_frame(&mut wire, b"this payload is longer")
+            .await
+            .unwrap();
         wire.truncate(8);
         let mut slice = wire.as_slice();
         assert!(read_frame(&mut slice).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn identity_request_returns_signed_display_name() {
+        let (signing_key, verifying_key) = crypto::generate_keypair();
+        let nl_id = crate::types::format_nl_id(&verifying_key.to_bytes());
+        let profile = Arc::new(RwLock::new(IdentityProfile {
+            nl_id,
+            display_name: "Night Link".to_string(),
+            signing_key,
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(AppState::new()));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_incoming_connection(stream, state, profile)
+                .await
+                .unwrap();
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        write_frame(&mut client, b"IDENTITY?").await.unwrap();
+        let payload = read_frame(&mut client).await.unwrap();
+        let response = String::from_utf8(payload).unwrap();
+        let contact = parse_identity_response(&response, "friend.onion:4444").unwrap();
+        assert_eq!(contact.alias, "Night Link");
+        server.await.unwrap();
     }
 
     #[test]
@@ -1579,10 +2353,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_group_invitation_and_mesh_connect_markers() {
+        let z = zeros_hex();
+        let sig = "00".repeat(64);
+        let snapshot = group::GroupSnapshot {
+            id: "NL-GRP-AAAA1234567890AB".to_string(),
+            name: "Team".to_string(),
+            creator: "NL-ABCD-1234".to_string(),
+            members: vec!["NL-ABCD-1234".to_string()],
+            contacts: Vec::new(),
+        };
+        let encoded = group::encode_snapshot(&snapshot).unwrap();
+        let invite = parse_connect(&format!(
+            "CONNECT NL-ABCD-1234 creator G_INVITE={} {} {} {} {}",
+            encoded, z, z, z, sig
+        ))
+        .unwrap();
+        assert_eq!(invite.group_invite.unwrap().id, snapshot.id);
+
+        let mesh = parse_connect(&format!(
+            "CONNECT NL-ABCD-1234 creator G_MESH=NL-GRP-AAAA1234567890AB {} {} {} {}",
+            z, z, z, sig
+        ))
+        .unwrap();
+        assert_eq!(
+            mesh.mesh_group_id.as_deref(),
+            Some("NL-GRP-AAAA1234567890AB")
+        );
+    }
+
+    #[test]
     fn parses_connect_rejects_bad_input() {
         assert!(parse_connect("CONNECT NL-ABC alice nothex nothex nothex nothex").is_none());
         assert!(parse_connect("CONNECT NL-ABC alice").is_none());
         assert!(parse_connect("MSG hello").is_none());
+    }
+
+    #[test]
+    fn verifies_signed_identity_card_and_rejects_tampering() {
+        let (signing_key, verifying_key) = crypto::generate_keypair();
+        let nl_id = crate::types::format_nl_id(&verifying_key.to_bytes());
+        let alias = "Night Link";
+        let response = create_identity_response(&nl_id, alias, &signing_key);
+        let contact = parse_identity_response(&response, "friend.onion:4444").unwrap();
+        assert_eq!(contact.nl_id, nl_id);
+        assert_eq!(contact.alias, alias);
+
+        let tampered = response.replace(&hex::encode(alias.as_bytes()), &hex::encode(b"Imposter"));
+        assert!(parse_identity_response(&tampered, "friend.onion:4444").is_err());
+    }
+
+    #[test]
+    fn normalizes_onion_addresses_and_rejects_clearnet() {
+        assert_eq!(
+            normalize_onion_address("friend.onion").unwrap(),
+            "friend.onion:4444"
+        );
+        assert_eq!(
+            normalize_onion_address("friend.onion:5555").unwrap(),
+            "friend.onion:5555"
+        );
+        assert!(normalize_onion_address("friend.example:4444").is_err());
     }
 
     #[test]
@@ -1622,9 +2453,7 @@ mod tests {
         );
 
         // Stored contact key mismatch -> rejected.
-        assert!(
-            verify_peer_identity(&nl_id, &ed_pub, &[9u8; 32], &eph_pub, &sig_bytes).is_err()
-        );
+        assert!(verify_peer_identity(&nl_id, &ed_pub, &[9u8; 32], &eph_pub, &sig_bytes).is_err());
 
         // Attacker re-signs with a different identity -> rejected.
         let (attacker_signing, _) = crypto::generate_keypair();
@@ -1636,9 +2465,7 @@ mod tests {
         // Tampered signature bytes -> rejected.
         let mut tampered = sig_bytes;
         tampered[0] ^= 0xff;
-        assert!(
-            verify_peer_identity(&nl_id, &ed_pub, &[], &eph_pub, &tampered).is_err()
-        );
+        assert!(verify_peer_identity(&nl_id, &ed_pub, &[], &eph_pub, &tampered).is_err());
     }
 
     #[test]

@@ -1,13 +1,13 @@
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use std::fs;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
-use tracing::{info, error, warn};
+use tracing::{error, info, warn};
 
 pub const TOR_PROXY_ADDR: &str = "127.0.0.1:9050";
 
@@ -50,13 +50,15 @@ pub fn start_tor_daemon() -> Result<(PathBuf, String), anyhow::Error> {
             let onion_addr = std::fs::read_to_string(&hs_dir)?.trim().to_string();
             return Ok((hs_dir.parent().unwrap().to_path_buf(), onion_addr));
         }
-        return Err(anyhow::anyhow!("Tor is running but no hidden service found"));
+        return Err(anyhow::anyhow!(
+            "Tor is running but no hidden service found"
+        ));
     }
 
     let tor_path = get_tor_path();
     if !tor_path.exists() {
         return Err(anyhow::anyhow!(
-            "tor.exe not found in:\n  1. Same folder as nite.exe\n  2. %APPDATA%\\nite\\tor\\"
+            "tor.exe not found in:\n  1. Same folder as nite-CLi.exe\n  2. %APPDATA%\\nite\\tor\\"
         ));
     }
 
@@ -69,41 +71,49 @@ pub fn start_tor_daemon() -> Result<(PathBuf, String), anyhow::Error> {
     let hs_dir_str = hs_dir.to_str().unwrap().replace("\\", "/");
 
     info!("Starting Tor daemon with hidden service...");
-    
+
     let mut command = Command::new(tor_path);
     command.args(&[
-        "--SocksPort", "9050",
-        "--DataDirectory", &data_dir_str,
-        "--CacheDirectory", &cache_dir_str,
-        "--HiddenServiceDir", &hs_dir_str,
-        "--HiddenServicePort", "4444",
-        "--HiddenServiceVersion", "3",
-        "--ClientOnly", "1",
-        "--AvoidDiskWrites", "1",
-        "--UseBridges", "0",
-        "--Log", "notice stdout",
+        "--SocksPort",
+        "9050",
+        "--DataDirectory",
+        &data_dir_str,
+        "--CacheDirectory",
+        &cache_dir_str,
+        "--HiddenServiceDir",
+        &hs_dir_str,
+        "--HiddenServicePort",
+        "4444",
+        "--HiddenServiceVersion",
+        "3",
+        "--ClientOnly",
+        "1",
+        "--AvoidDiskWrites",
+        "1",
+        "--UseBridges",
+        "0",
+        "--Log",
+        "notice stdout",
     ]);
     // Tor writes its own logs to stdout/stderr. Suppress them so raw notices
     // (e.g. timeout recalibration) never interleave with the NightLink UI.
     // Failures still surface through our own timeouts and error messages.
     command.stdout(Stdio::null());
     command.stderr(Stdio::null());
-    
+
     command.spawn()?;
 
     // Wait for hostname file (contains .onion address)
     let hostname_path = hs_dir.join("hostname");
     for _ in 0..60 {
         if hostname_path.exists() {
-            let onion_addr = fs::read_to_string(&hostname_path)?
-                .trim()
-                .to_string();
+            let onion_addr = fs::read_to_string(&hostname_path)?.trim().to_string();
             info!("Hidden service created: {}", onion_addr);
             return Ok((hs_dir, onion_addr));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    
+
     error!("Failed to generate .onion address");
     Err(anyhow::anyhow!("Failed to generate .onion address. Check %APPDATA%\\nite\\tor\\hidden_service\\ for errors."))
 }
@@ -183,10 +193,7 @@ pub async fn connect_via_tor_once(address: &str) -> anyhow::Result<TcpStream> {
     connect_with_retries(address, 1).await
 }
 
-async fn connect_with_retries(
-    address: &str,
-    max_attempts: u32,
-) -> anyhow::Result<TcpStream> {
+async fn connect_with_retries(address: &str, max_attempts: u32) -> anyhow::Result<TcpStream> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=max_attempts {
         match try_connect_via_socks(address).await {
@@ -245,7 +252,10 @@ async fn try_connect_via_socks(address: &str) -> anyhow::Result<TcpStream> {
         return Err(anyhow::anyhow!("SOCKS5 proxy returned an invalid response"));
     }
     if header[1] != 0x00 {
-        return Err(anyhow::anyhow!("SOCKS5 connection failed with code {}", header[1]));
+        return Err(anyhow::anyhow!(
+            "SOCKS5 connection failed with code {}",
+            header[1]
+        ));
     }
 
     match header[3] {
@@ -263,7 +273,11 @@ async fn try_connect_via_socks(address: &str) -> anyhow::Result<TcpStream> {
             let mut rest = [0u8; 18];
             stream.read_exact(&mut rest).await?;
         }
-        _ => return Err(anyhow::anyhow!("SOCKS5 response used an unsupported address type")),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "SOCKS5 response used an unsupported address type"
+            ))
+        }
     }
 
     Ok(stream)

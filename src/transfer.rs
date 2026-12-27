@@ -18,7 +18,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use dirs::download_dir as os_download_dir;
@@ -74,23 +74,17 @@ pub enum TransferState {
     Accepted,
     Transferring { bytes_transferred: u64 },
     Completed,
-    Cancelled { reason: String },
-    Failed { error: String },
 }
 
 /// Active transfer being tracked by the application.
 #[derive(Debug, Clone)]
 pub struct ActiveTransfer {
-    pub transfer_id: TransferId,
-    pub peer_nl_id: String,
     pub peer_alias: String,
     pub file_name: String,
     pub size_bytes: u64,
     pub sha256: String,
-    pub chunk_size: usize,
     pub state: TransferState,
     pub is_sender: bool,
-    pub started_at: Instant,
     pub bytes_transferred: u64,
     pub next_chunk_index: u64,
     pub partial_path: Option<PathBuf>,
@@ -106,7 +100,6 @@ pub struct PendingFileOffer {
     pub file_name: String,
     pub size_bytes: u64,
     pub sha256: String,
-    pub offered_at: Instant,
 }
 
 /// Compute SHA-256 hash of a file.
@@ -174,10 +167,7 @@ pub fn resolve_download_dir(download_dir: &Option<PathBuf>) -> PathBuf {
 /// e.g. report.pdf -> report (1).pdf -> report (2).pdf
 pub fn unique_download_path(dir: &Path, name: &str) -> PathBuf {
     let base = Path::new(name);
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     let mut candidate = dir.join(name);
@@ -346,7 +336,10 @@ mod tests {
 
     #[test]
     fn sanitize_filename_strips_path() {
-        assert_eq!(sanitize_filename("folder/report.pdf").unwrap(), "report.pdf");
+        assert_eq!(
+            sanitize_filename("folder/report.pdf").unwrap(),
+            "report.pdf"
+        );
         assert_eq!(
             sanitize_filename("C:\\Windows\\evil.txt").unwrap(),
             "evil.txt"
@@ -397,7 +390,12 @@ mod tests {
         let text = serialize_frame(&offer);
         let deserialized = deserialize_frame(&text).unwrap();
         assert!(matches!(deserialized, FileFrame::FileOffer { .. }));
-        if let FileFrame::FileOffer { file_name, size_bytes, .. } = deserialized {
+        if let FileFrame::FileOffer {
+            file_name,
+            size_bytes,
+            ..
+        } = deserialized
+        {
             assert_eq!(file_name, "report.pdf");
             assert_eq!(size_bytes, 1024);
         }
